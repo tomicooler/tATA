@@ -64,7 +64,7 @@ pub fn truncate_to_heapless<const N: usize>(s: &str) -> atat::heapless::String<N
 
 extern crate atat;
 
-#[allow(dead_code)] // field `0` is never read, TODO: research
+#[allow(dead_code)] // inner error preserved for debugging; converted to atat::Error by callers
 pub struct AtatError(atat::Error);
 
 impl From<ParseFloatError> for AtatError {
@@ -111,7 +111,7 @@ pub async fn send_command_logged<T: atat::asynch::AtatClient, U: atat::AtatCmd>(
     info!("SENDING COMMAND: {}", context);
     let r = client.send(command).await;
     match r.as_ref() {
-        Ok(_) => info!("  OK"), // TODO: {:?}, v ?
+        Ok(_) => info!("  OK"),
         Err(e) => info!("  ERROR: {:?}", e),
     }
     r

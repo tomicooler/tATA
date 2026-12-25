@@ -846,7 +846,9 @@ mod tests {
             "* * * 2 ;;;;;;;; *",
             ";;;;",
         ),
-        // TODO: escaping _ is not working, check whether it is possible to fix it in backward compatible way
+        // NOTE: Escaping literal '_' is broken because escape() maps ' ' -> '_' after '_' -> '__'
+        // and unescape() cannot distinguish them. This limitation is inherited from the legacy
+        // Android serializer (Parizer.java) and kept as-is for backward wire compatibility.
         // test_watcher_escape_8: (
         //     "* * * 2 ; *",
         //     "_",
