@@ -13,15 +13,15 @@ A car anti-theft and GPS/GSM tracking firmware written in `#![no_std]` Rust for 
 - **Microphone monitoring** — Auto-answers calls from the paired phone number (rejecting unknown callers), and can call you back on demand.
 - **Low battery alerts** — Sends an SMS alert when battery charge drops below 25% (rate-limited to once every 3 hours).
 - **Remote configuration & persistence** — Runtime configuration via SMS stored in RP2040 internal flash alongside device status (location, park zone, battery state).
-- **Legacy Android compatibility** — Preserves the SMS wire format of the original [tATA Watcher SMS](https://play.google.com/store/apps/details?id=com.tomicooler.tata.watchersms) app ([APK](https://github.com/tomicooler/tATAPowerDetector/raw/master/releases/watchersms.apk)).
+- **Companion Android app** — Modern Kotlin / Jetpack Compose / MapLibre app in `app/` communicating over URL-safe Base64 Protobuf SMS (`$Tata/...`), with a remote device configuration editor and no Google Maps API key required.
 
-> An earlier C++ prototype with basic SIM868 interfacing is preserved on the [cpp-backup](https://github.com/tomicooler/tATA/tree/cpp-backup) branch.
+> The legacy Android app (*Watcher SMS*, 2014–2018) and its custom text serializer are preserved on the [`old-android-app`](https://github.com/tomicooler/tATA/tree/old-android-app) branch. An earlier C++ prototype with basic SIM868 interfacing is preserved on the [cpp-backup](https://github.com/tomicooler/tATA/tree/cpp-backup) branch.
 
 ## How It Works
 
 ```mermaid
 flowchart LR
-    Phone["Owner Phone / Watcher SMS"] <-->|"SMS commands & replies / Voice calls"| Net["GSM Network"]
+    Phone["Owner Phone / tATA App"] <-->|"SMS commands & replies / Voice calls"| Net["GSM Network"]
     Net <--> Modem["Pico-SIM868 (GSM/GPRS/GNSS)"]
     Sats["GNSS Satellites"] --> Modem
     Modem <-->|"UART0 (AT & URCs) + GP14 PWRKEY"| Pico["Raspberry Pi Pico (RP2040)"]
@@ -35,7 +35,7 @@ flowchart LR
    - Initializes call audio/CLIP, UCS2 SMS mode, syncs the board clock (RTC on RP2040, AON timer on RP2350) from GNSS time, and optionally calls the paired phone (`bootcall`).
 2. **Main event loop**
    - **Periodic RTC alarm** (interval from `checksecs`): when `service` is enabled, checks battery level and runs a location refresh (GPS first, GSM fallback if an APN is set), updating parking/theft state and persisting status to flash.
-   - **Incoming SMS (`+CMTI`)**: parses `$tATA/...` (human-readable) or `$TATA/...` (machine-encoded) commands, authenticates with the password, executes actions, persists changes, and replies by SMS.
+   - **Incoming SMS (`+CMTI`)**: parses `$Tata/<base64url>` (Protobuf commands from the Android app) or `$tATA/...` (human-readable commands), authenticates with the password, executes actions, persists changes, and replies by SMS.
    - **Incoming call (`+CLIP`)**: auto-answers after 2 s if the caller matches the configured `phone`; otherwise hangs up immediately.
 
 ## First-Time Setup & Configuration
@@ -110,20 +110,20 @@ All operational commands use the format `<prefix>/<command>/<password>`:
 | `$tATA/park off/<password>` | Clears the parked zone |
 | `$tATA/service on/<password>` | Enables periodic background battery/location checks (persisted) |
 | `$tATA/service off/<password>` | Disables periodic background checks (manual `$tATA/location` still works; persisted) |
-| `$TATA/<encoded>/<password>` | Machine-encoded command used by the legacy *Watcher SMS* Android app |
+| `$Tata/<base64url>` | Versioned Protobuf command ([proto/tata.proto](proto/tata.proto)) used by the Android app (`refresh`, `call`, `set_park`, `set_service`, `get_config`, `set_config`) |
 
 ## Known Limitations
 
 - During an active voice call, periodic refreshes skip GSM GPRS fallback (GPS only) until the call ends.
-- The legacy Android app (`app/`) is unmaintained and kept as the wire-protocol reference.
+- On Android 13+, sideloaded APKs must enable *Allow restricted settings* in *App info* before granting SMS permissions.
 
 ## Project Structure
 
+- `proto/tata.proto` — Shared Protobuf wire schema for firmware and Android app (`$Tata/<base64url_nopad>`).
 - `pico/` — Active Rust firmware workspace:
   - `pico/app/` (`tATA-pico`) — RP2040/RP2350 binary (`embassy-rp`, `embassy-executor`, `atat`, `sequential-storage`, `defmt`).
-  - `pico/pico-lib/` — `#![no_std]` library containing SIM868 AT drivers, URC definitions, UCS2 SMS encoding, wire serialization (`poro.rs`), persistence (`store.rs`), and `Service` business logic.
-  - `pico/machine-derive/` — Proc-macro crate for `poro.rs` serialization.
-- `app/` — Legacy Android Studio/Gradle companion app (*Watcher SMS*, 2014–2018).
+  - `pico/pico-lib/` — `#![no_std]` library containing SIM868 AT drivers, URC definitions, UCS2 SMS encoding, Protobuf protocol (`protocol.rs`), persistence (`store.rs`), and `Service` business logic.
+- `app/` — Kotlin / Jetpack Compose / MapLibre Android companion app (*tATA*, sideloaded APK, requires JDK 17–21 to build). See the `old-android-app` branch for the legacy Java/Google Maps app.
 - `docs/` — Helper script (`download-pdfs.sh`) to fetch SIM800/SIM868 reference PDFs (gitignored via `docs/.gitignore`).
 
 ## Documentation
@@ -186,3 +186,35 @@ Reading the logs:
 minicom -b 115200 -o -D /dev/serial0 # for uart
 minicom -b 115200 -o -D /dev/ttyACM0 # for usb
 ```
+
+### Android App
+
+Prerequisites:
+- **JDK 17 or 21** (set as default or via `JAVA_HOME`)
+- **Android SDK** (`android-36`, `build-tools 36.0.0`), exposed via `ANDROID_HOME` or `app/local.properties` (`sdk.dir=/path/to/Android/Sdk`)
+
+Building and testing:
+
+```shell
+cd app
+
+# run unit tests (includes shared Protobuf golden-vector tests)
+ANDROID_HOME="$HOME/Android/Sdk" ./gradlew testDebugUnitTest
+
+# build debug APK
+ANDROID_HOME="$HOME/Android/Sdk" ./gradlew assembleDebug
+# output: app/app/build/outputs/apk/debug/app-debug.apk
+```
+
+Installing on a phone:
+
+```shell
+# recommended: install via adb (bypasses Android 13+ restricted settings)
+adb install -r app/app/build/outputs/apk/debug/app-debug.apk
+```
+
+If sideloading the APK file directly (browser / file manager) on **Android 13+**:
+1. Install `app-debug.apk` (allowing unknown apps for that installer).
+2. Open **Settings → Apps → tATA → ⋮ → Allow restricted settings**.
+3. Open **tATA**, tap **+** on the top device selector, and tap **Grant** to allow SMS, location, and notification permissions.
+4. Add a tracker device (name, tracker SIM phone number, and SMS command password), then optionally open **Configure … (SMS)** to set the tracker's **Alert Phone Number** and other device settings.
