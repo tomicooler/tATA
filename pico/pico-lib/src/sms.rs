@@ -45,13 +45,18 @@ impl<'a> AtatCmd for AtSMSData {
 
     fn write(&self, buf: &mut [u8]) -> usize {
         // TODO: UCS2HexString could be enchanted with append ctrl+z then AtSMSData would not need custom write/parse.
-        let v: String<512> = encode_utf16_hex_string(self.message.text.as_bytes()).unwrap();
+        let Ok(v) = encode_utf16_hex_string::<640>(self.message.text.as_bytes()) else {
+            return 0;
+        };
         let bytes = v.as_bytes();
-        let len = bytes.len();
         let ctrl_z = b"\x1a";
-        buf[..len].copy_from_slice(bytes);
-        buf[len..len + ctrl_z.len()].copy_from_slice(ctrl_z);
-        len + ctrl_z.len()
+        let total = bytes.len() + ctrl_z.len();
+        if buf.len() < total {
+            return 0;
+        }
+        buf[..bytes.len()].copy_from_slice(bytes);
+        buf[bytes.len()..total].copy_from_slice(ctrl_z);
+        total
     }
 
     fn parse(
@@ -60,12 +65,10 @@ impl<'a> AtatCmd for AtSMSData {
     ) -> Result<Self::Response, atat::Error> {
         match resp {
             Ok(v) => {
-                let s = core::str::from_utf8(&v["+CMGS: ".len()..])
-                    .map_err(|_o| -> atat::Error { atat::Error::Parse })?;
-                let mr: i32 = s
-                    .parse()
-                    .map_err(|_o| -> atat::Error { atat::Error::Parse })?;
-                return Ok(SMSDataResponse { mr: mr });
+                let s = v.strip_prefix(b"+CMGS: ").ok_or(atat::Error::Parse)?;
+                let s = core::str::from_utf8(s).map_err(|_| atat::Error::Parse)?;
+                let mr: i32 = s.parse().map_err(|_| atat::Error::Parse)?;
+                Ok(SMSDataResponse { mr })
             }
             Err(_) => Err(atat::Error::Parse),
         }
@@ -340,64 +343,65 @@ pub async fn read_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
             // 23/08/06,15:42:16+08
             // 26/01/10,17:25:32+04
             let datetime = v.date_time.as_str();
-            let offset_date_time = if datetime.len() == "26/01/10,17:25:32+04".len() {
-                let (year, rest) = datetime.split_at(2);
-                let (_, rest) = rest.split_at(1); // /
-                let (month, rest) = rest.split_at(2);
-                let (_, rest) = rest.split_at(1); // /
-                let (day, rest) = rest.split_at(2);
-                let (_, rest) = rest.split_at(1); // ,
-                let (hour, rest) = rest.split_at(2);
-                let (_, rest) = rest.split_at(1); // :
-                let (minute, rest) = rest.split_at(2);
-                let (_, rest) = rest.split_at(1); // :
-                let (second, rest) = rest.split_at(2);
-                let (sign, time_zone) = rest.split_at(1); // +/-
+            let offset_date_time =
+                if datetime.is_ascii() && datetime.len() == "26/01/10,17:25:32+04".len() {
+                    let (year, rest) = datetime.split_at(2);
+                    let (_, rest) = rest.split_at(1); // /
+                    let (month, rest) = rest.split_at(2);
+                    let (_, rest) = rest.split_at(1); // /
+                    let (day, rest) = rest.split_at(2);
+                    let (_, rest) = rest.split_at(1); // ,
+                    let (hour, rest) = rest.split_at(2);
+                    let (_, rest) = rest.split_at(1); // :
+                    let (minute, rest) = rest.split_at(2);
+                    let (_, rest) = rest.split_at(1); // :
+                    let (second, rest) = rest.split_at(2);
+                    let (sign, time_zone) = rest.split_at(1); // +/-
 
-                let mut utc_offset_seconds: i32 = time_zone.parse().unwrap_or_default();
-                utc_offset_seconds *= 15; // quarter of an hour
-                utc_offset_seconds *= 60; // to second
-                if sign == "-" {
-                    utc_offset_seconds *= -1;
-                }
+                    let mut utc_offset_seconds: i32 = time_zone.parse().unwrap_or_default();
+                    utc_offset_seconds *= 15; // quarter of an hour
+                    utc_offset_seconds *= 60; // to second
+                    if sign == "-" {
+                        utc_offset_seconds *= -1;
+                    }
 
-                let utc_offset = fasttime::UtcOffset::from_seconds(utc_offset_seconds)
-                    .unwrap_or(fasttime::UtcOffset::from_seconds(0).unwrap());
+                    let utc_offset = fasttime::UtcOffset::from_seconds(utc_offset_seconds)
+                        .unwrap_or(fasttime::UtcOffset::from_seconds(0).unwrap());
 
-                fasttime::OffsetDateTime {
-                    utc: fasttime::DateTime {
-                        date: fasttime::Date {
-                            year: 2000 + year.parse::<i32>().unwrap_or_default(),
-                            month: month.parse().unwrap_or_default(),
-                            day: day.parse().unwrap_or_default(),
+                    fasttime::OffsetDateTime {
+                        utc: fasttime::DateTime {
+                            date: fasttime::Date {
+                                year: 2000 + year.parse::<i32>().unwrap_or_default(),
+                                month: month.parse().unwrap_or_default(),
+                                day: day.parse().unwrap_or_default(),
+                            },
+                            time: fasttime::Time {
+                                hour: hour.parse().unwrap_or_default(),
+                                minute: minute.parse().unwrap_or_default(),
+                                second: second.parse().unwrap_or_default(),
+                                nanosecond: 0,
+                            },
                         },
-                        time: fasttime::Time {
-                            hour: hour.parse().unwrap_or_default(),
-                            minute: minute.parse().unwrap_or_default(),
-                            second: second.parse().unwrap_or_default(),
-                            nanosecond: 0,
+                        offset: utc_offset,
+                    }
+                } else {
+                    fasttime::OffsetDateTime {
+                        utc: fasttime::DateTime {
+                            date: fasttime::Date {
+                                year: 2000,
+                                month: 1,
+                                day: 1,
+                            },
+                            time: fasttime::Time {
+                                hour: 0,
+                                minute: 0,
+                                second: 0,
+                                nanosecond: 0,
+                            },
                         },
-                    },
-                    offset: utc_offset,
-                }
-            } else {
-                fasttime::OffsetDateTime {
-                    utc: fasttime::DateTime {
-                        date: fasttime::Date {
-                            year: 2000,
-                            month: 1,
-                            day: 1,
-                        },
-                        time: fasttime::Time {
-                            hour: 0,
-                            minute: 0,
-                            second: 0,
-                            nanosecond: 0,
-                        },
-                    },
-                    offset: fasttime::UtcOffset::from_seconds(0).unwrap(),
-                }
-            };
+                        offset: fasttime::UtcOffset::from_seconds(0).unwrap(),
+                    }
+                };
 
             Ok(Sms {
                 stat: SmsStat::from_str(&v.stat)?,

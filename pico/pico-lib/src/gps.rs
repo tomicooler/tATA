@@ -93,7 +93,7 @@ fn parse_gnss_navigation_information(
     response: &[u8],
 ) -> Result<GnssNavigationInformationResponse, AtatError> {
     debug!("   parse_gnss_navigation_information input: {:?}", response);
-    const LEN: usize = "CGNSINF+: ".len();
+    const LEN: usize = "+CGNSINF: ".len();
     if response.len() < LEN {
         return Err(atat::Error::Parse.into());
     }
@@ -420,13 +420,17 @@ pub async fn get_gps_unix_timestamp_millis<T: atat::asynch::AtatClient, U: crate
 
 fn get_unix_timestamp_millis(utc_date_time: Bytes<18>) -> i64 {
     let datetime = bytes_to_string(&utc_date_time);
-    let (year, rest) = datetime.as_str().split_at(4);
-    let (month, rest) = rest.split_at(2);
-    let (day, rest) = rest.split_at(2);
-    let (hour, rest) = rest.split_at(2);
-    let (minute, rest) = rest.split_at(2);
-    let (second, rest) = rest.split_at(2);
-    let (_, millis) = rest.split_at(1);
+    let s = datetime.as_str();
+    if !s.is_ascii() || s.len() < 14 {
+        return 0;
+    }
+    let year = &s[0..4];
+    let month = &s[4..6];
+    let day = &s[6..8];
+    let hour = &s[8..10];
+    let minute = &s[10..12];
+    let second = &s[12..14];
+    let millis = s.get(15..).unwrap_or("0");
 
     let datetime = DateTime {
         date: Date {
@@ -441,7 +445,7 @@ fn get_unix_timestamp_millis(utc_date_time: Bytes<18>) -> i64 {
             nanosecond: millis.parse::<u32>().unwrap_or_default() * 1_000_000u32,
         },
     };
-    return (datetime.unix_timestamp_nanos() / 1_000_000) as i64;
+    (datetime.unix_timestamp_nanos() / 1_000_000) as i64
 }
 
 #[cfg(test)]

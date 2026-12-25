@@ -1,6 +1,5 @@
 use defmt::Format;
 
-use alloc::format;
 use atat::atat_derive::AtatCmd;
 use atat::atat_derive::AtatEnum;
 use atat::atat_derive::AtatResp;
@@ -358,39 +357,44 @@ pub async fn get_gsm_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
                 }
 
                 let date = bytes_to_string(&resp.date);
-                let (day, rest) = date.as_str().split_at(2);
-                let (_, rest) = rest.split_at(1);
-                let (month, rest) = rest.split_at(2);
-                let (_, rest) = rest.split_at(1);
-                let (yy, _) = rest.split_at(2);
-                let year = format!("20{}", yy);
-
                 let time = bytes_to_string(&resp.time);
-                let (hour, rest) = time.as_str().split_at(2);
-                let (_, rest) = rest.split_at(1);
-                let (minute, rest) = rest.split_at(2);
-                let (_, rest) = rest.split_at(1);
-                let (second, _) = rest.split_at(2);
+                let date_str = date.as_str();
+                let time_str = time.as_str();
+                let unix_timestamp_millis = if date_str.is_ascii()
+                    && date_str.len() >= 8
+                    && time_str.is_ascii()
+                    && time_str.len() >= 8
+                {
+                    let day = &date_str[0..2];
+                    let month = &date_str[3..5];
+                    let yy = &date_str[6..8];
+                    let hour = &time_str[0..2];
+                    let minute = &time_str[3..5];
+                    let second = &time_str[6..8];
 
-                let datetime = DateTime {
-                    date: Date {
-                        year: year.parse().unwrap_or_default(),
-                        month: month.parse().unwrap_or_default(),
-                        day: day.parse().unwrap_or_default(),
-                    },
-                    time: fasttime::Time {
-                        hour: hour.parse().unwrap_or_default(),
-                        minute: minute.parse().unwrap_or_default(),
-                        second: second.parse().unwrap_or_default(),
-                        nanosecond: 0,
-                    },
+                    let datetime = DateTime {
+                        date: Date {
+                            year: 2000 + yy.parse::<i32>().unwrap_or_default(),
+                            month: month.parse().unwrap_or_default(),
+                            day: day.parse().unwrap_or_default(),
+                        },
+                        time: fasttime::Time {
+                            hour: hour.parse().unwrap_or_default(),
+                            minute: minute.parse().unwrap_or_default(),
+                            second: second.parse().unwrap_or_default(),
+                            nanosecond: 0,
+                        },
+                    };
+                    (datetime.unix_timestamp_nanos() / 1_000_000) as i64
+                } else {
+                    0
                 };
 
                 loc = Some(location::Location {
                     latitude: resp.latitude.unwrap_or_default(),
                     longitude: resp.longitude.unwrap_or_default(),
                     accuracy: resp.accuracy.unwrap_or_default(),
-                    unix_timestamp_millis: (datetime.unix_timestamp_nanos() / 1_000_000) as i64,
+                    unix_timestamp_millis,
                 });
                 break;
             }
