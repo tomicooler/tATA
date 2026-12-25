@@ -13,5 +13,6 @@ pub mod network;
 pub mod poro;
 pub mod service;
 pub mod sms;
+pub mod store;
 pub mod urc;
 pub mod utils;

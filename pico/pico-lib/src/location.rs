@@ -1,7 +1,8 @@
 use crate::{gps::get_gps_location, gsm::get_gsm_location};
 use defmt::Format;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Format, PartialEq)]
+#[derive(Clone, Copy, Debug, Format, PartialEq, Serialize, Deserialize)]
 pub struct Location {
     pub latitude: f64,
     pub longitude: f64,

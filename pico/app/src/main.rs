@@ -9,14 +9,21 @@ use embassy_executor::Spawner;
 use embassy_futures::select::{Either, select};
 use embassy_rp::adc::{Adc, Channel, Config, InterruptHandler as AdcInterruptHandler};
 use embassy_rp::bind_interrupts;
+use embassy_rp::flash::{Async as FlashAsync, Flash};
 use embassy_rp::gpio::{Level, Output, Pull};
-use embassy_rp::peripherals::{RTC, UART0};
+use embassy_rp::peripherals::{DMA_CH0, FLASH, RTC, UART0};
 use embassy_rp::rtc::{DateTime, DateTimeFilter, DayOfWeek, Rtc};
 use embassy_rp::uart::{self, BufferedInterruptHandler, BufferedUart, BufferedUartRx};
 use embassy_sync::pubsub;
 use embassy_time::{Duration, Timer};
 use embedded_alloc::LlffHeap as Heap;
 use pico_lib::service::{Configuration, DeviceStatus, Service};
+use pico_lib::store::{
+    KEY_CONFIG, KEY_STATUS, MAX_RECORD_SIZE, Store, decode_config, decode_status, encode_config,
+    encode_status,
+};
+use sequential_storage::cache::{Cache, Uncached};
+use sequential_storage::map::{MapConfig, MapStorage, Value};
 use static_cell::StaticCell;
 use {defmt_rtt as _, panic_probe as _};
 
@@ -33,11 +40,15 @@ static HEAP: Heap = Heap::empty();
 const INGRESS_BUF_SIZE: usize = 1024;
 const URC_CAPACITY: usize = 16;
 const URC_SUBSCRIBERS: usize = 3;
+const FLASH_SIZE: usize = 2 * 1024 * 1024;
+const STORAGE_START: u32 = 0x1F_0000;
+const STORAGE_END: u32 = 0x20_0000;
 
 bind_interrupts!(struct Irqs {
     UART0_IRQ => BufferedInterruptHandler<UART0>;
     ADC_IRQ_FIFO => AdcInterruptHandler;
     RTC_IRQ => embassy_rp::rtc::InterruptHandler;
+    DMA_IRQ_0 => embassy_rp::dma::InterruptHandler<DMA_CH0>;
 });
 
 #[embassy_executor::main]
@@ -119,28 +130,47 @@ async fn main(spawner: Spawner) {
 
     let mut sub = URC_CHANNEL.subscribe().unwrap();
 
-    let mut service = Service {
-        cfg: Configuration {
-            phone_number: String::try_from("+36301234567").unwrap(),
-            sms_password: String::try_from("12345").unwrap(),
-            apn: String::try_from("online").unwrap(),
-            service_enabled: true,
-            locator_poll_count: 10,
-            check_period_seconds: 15 * 60,
-            call_after_boot: true,
-            debug_alerts: true,
-            battery_alerts: true,
-            detect_parking: true,
-            keep_n_sms: 20,
-        },
-        status: DeviceStatus {
-            last_big_location_change: 0,
-            location: None,
-            park_location: None,
-            battery: 1.0f32,
-            last_battery_alert: 0,
-        },
+    let flash = Flash::<FLASH, FlashAsync, FLASH_SIZE>::new(p.FLASH, p.DMA_CH0, Irqs);
+    let mut store = FlashStore::new(flash);
+
+    let default_cfg = Configuration {
+        phone_number: String::try_from("+36301234567").unwrap(),
+        sms_password: String::try_from("12345").unwrap(),
+        apn: String::try_from("online").unwrap(),
+        service_enabled: true,
+        locator_poll_count: 10,
+        check_period_seconds: 15 * 60,
+        call_after_boot: true,
+        debug_alerts: true,
+        battery_alerts: true,
+        detect_parking: true,
+        keep_n_sms: 20,
     };
+    let default_status = DeviceStatus {
+        last_big_location_change: 0,
+        location: None,
+        park_location: None,
+        battery: 1.0f32,
+        last_battery_alert: 0,
+    };
+
+    let cfg = match store.load_config().await {
+        Some(cfg) => cfg,
+        None => {
+            info!("No stored config found, saving defaults");
+            store.save_config(&default_cfg).await;
+            default_cfg
+        }
+    };
+    let status = match store.load_status().await {
+        Some(status) => status,
+        None => {
+            info!("No stored status found, starting fresh");
+            default_status
+        }
+    };
+
+    let mut service = Service { cfg, status };
 
     service.init(&mut client, &mut pico).await;
     pico.rtc
@@ -165,8 +195,10 @@ async fn main(spawner: Spawner) {
                 );
 
                 if service.cfg.service_enabled {
-                    service.update_battery(&mut client, &mut pico).await;
-                    service.refresh(&mut client, &mut pico).await;
+                    service
+                        .update_battery(&mut client, &mut pico, &mut store)
+                        .await;
+                    service.refresh(&mut client, &mut pico, &mut store).await;
                 }
 
                 let check_period_minutes =
@@ -200,7 +232,7 @@ async fn main(spawner: Spawner) {
                         }
                         urc::Urc::NewMessageIndicationUrc(v) => {
                             service
-                                .handle_sms(&mut client, &mut pico, v.index as u32)
+                                .handle_sms(&mut client, &mut pico, &mut store, v.index as u32)
                                 .await;
                         }
                         _ => (),
@@ -249,6 +281,103 @@ fn convert_to_celsius(raw_temp: u16) -> f32 {
     let sign = if temp < 0.0 { -1.0 } else { 1.0 };
     let rounded_temp_x10: i16 = ((temp * 10.0) + 0.5 * sign) as i16;
     (rounded_temp_x10 as f32) / 10.0
+}
+
+struct FlashStore<'d> {
+    storage: MapStorage<
+        u8,
+        Flash<'d, FLASH, FlashAsync, FLASH_SIZE>,
+        Cache<Uncached, Uncached, Uncached, u8>,
+    >,
+    data_buf: [u8; MAX_RECORD_SIZE + 16],
+}
+
+impl<'d> FlashStore<'d> {
+    fn new(flash: Flash<'d, FLASH, FlashAsync, FLASH_SIZE>) -> Self {
+        let storage = MapStorage::new(
+            flash,
+            const { MapConfig::new(STORAGE_START..STORAGE_END) },
+            Cache::new_uncached(),
+        );
+        Self {
+            storage,
+            data_buf: [0u8; MAX_RECORD_SIZE + 16],
+        }
+    }
+
+    async fn load_config(&mut self) -> Option<Configuration> {
+        match self
+            .storage
+            .fetch_item::<&[u8]>(&mut self.data_buf, &KEY_CONFIG)
+            .await
+        {
+            Ok(Some(bytes)) => match decode_config(bytes) {
+                Some(cfg) => Some(cfg),
+                None => {
+                    warn!("Stored config invalid or schema mismatch, using defaults");
+                    None
+                }
+            },
+            Ok(None) => None,
+            Err(e) => {
+                warn!("Flash read error (config): {:?}", e);
+                None
+            }
+        }
+    }
+
+    async fn load_status(&mut self) -> Option<DeviceStatus> {
+        match self
+            .storage
+            .fetch_item::<&[u8]>(&mut self.data_buf, &KEY_STATUS)
+            .await
+        {
+            Ok(Some(bytes)) => match decode_status(bytes) {
+                Some(status) => Some(status),
+                None => {
+                    warn!("Stored status invalid or schema mismatch, using defaults");
+                    None
+                }
+            },
+            Ok(None) => None,
+            Err(e) => {
+                warn!("Flash read error (status): {:?}", e);
+                None
+            }
+        }
+    }
+}
+
+impl Store for FlashStore<'_> {
+    async fn save_config(&mut self, cfg: &Configuration) {
+        let mut enc_buf = [0u8; MAX_RECORD_SIZE];
+        let Ok(encoded) = encode_config(cfg, &mut enc_buf) else {
+            warn!("Failed to encode config for flash");
+            return;
+        };
+        if let Err(e) = self
+            .storage
+            .store_item_generic::<dyn Value + Sync>(&mut self.data_buf, &KEY_CONFIG, &encoded)
+            .await
+        {
+            warn!("Flash write error (config): {:?}", e);
+        }
+    }
+
+    async fn save_status(&mut self, status: &DeviceStatus) {
+        let mut enc_buf = [0u8; MAX_RECORD_SIZE];
+        let Ok(encoded) = encode_status(status, &mut enc_buf) else {
+            warn!("Failed to encode status for flash");
+            return;
+        };
+        if let Err(e) = self
+            .storage
+            .store_item_generic::<dyn Value + Sync>(&mut self.data_buf, &KEY_STATUS, &encoded)
+            .await
+        {
+            warn!("Flash write error (status): {:?}", e);
+        }
+    }
 }
 
 struct Pico<'a> {
