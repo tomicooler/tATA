@@ -6,7 +6,7 @@ use atat::heapless::String;
 use atat::{AtatIngress, DefaultDigester, Ingress, ResponseSlot, UrcChannel};
 use defmt::*;
 use embassy_executor::Spawner;
-use embassy_futures::select::{Either, select};
+use embassy_futures::select::{Either3, select3};
 use embassy_rp::adc::{Adc, Channel, Config, InterruptHandler as AdcInterruptHandler};
 use embassy_rp::bind_interrupts;
 use embassy_rp::flash::{Async as FlashAsync, Flash};
@@ -170,16 +170,26 @@ async fn main(spawner: Spawner) {
         }
     };
 
-    let mut service = Service { cfg, status };
+    let mut service = Service::new(cfg, status);
 
     service.init(&mut client, &mut pico).await;
     pico.rtc
         .schedule_alarm(DateTimeFilter::default().second(30));
 
     loop {
-        match select(pico.rtc.wait_for_alarm(), sub.next_message()).await {
+        let call_remaining_ms = service
+            .active_call_deadline_ms()
+            .map(|deadline| (deadline - pico.rtc_now_millis()).max(0) as u64);
+        let call_timeout = async {
+            match call_remaining_ms {
+                Some(ms) => Timer::after(Duration::from_millis(ms)).await,
+                None => core::future::pending::<()>().await,
+            }
+        };
+
+        match select3(pico.rtc.wait_for_alarm(), sub.next_message(), call_timeout).await {
             // Alarm triggered
-            Either::First(_) => {
+            Either3::First(_) => {
                 pico.set_led_high();
                 let dt = pico.rtc.now().unwrap();
                 info!(
@@ -209,7 +219,7 @@ async fn main(spawner: Spawner) {
                 pico.set_led_low();
             }
             // Unsolicited Message
-            Either::Second(m) => {
+            Either3::Second(m) => {
                 pico.set_led_high();
                 let dt = pico.rtc.now().unwrap();
                 info!(
@@ -235,12 +245,24 @@ async fn main(spawner: Spawner) {
                                 .handle_sms(&mut client, &mut pico, &mut store, v.index as u32)
                                 .await;
                         }
+                        urc::Urc::NoCarrier
+                        | urc::Urc::Busy
+                        | urc::Urc::NoAnswer
+                        | urc::Urc::NoDialtone => {
+                            service.handle_call_ended();
+                        }
                         _ => (),
                     },
                     pubsub::WaitResult::Lagged(b) => {
                         info!("Urc Lagged messages: {}", b);
                     }
                 }
+                pico.set_led_low();
+            }
+            // Active call timeout expired
+            Either3::Third(_) => {
+                pico.set_led_high();
+                service.handle_call_timeout(&mut client, &mut pico).await;
                 pico.set_led_low();
             }
         }

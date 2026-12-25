@@ -115,7 +115,7 @@ All operational commands use the format `<prefix>/<command>/<password>`:
 ## Known Limitations
 
 - GSM fallback (`AT+CIFSR` in `pico/pico-lib/src/gsm.rs`) still has a timeout note to verify on hardware.
-- Active calls (`call_number`) currently block the main event loop for 5 minutes while keeping the call open (the UART ingress task keeps buffering URCs).
+- During an active voice call, periodic refreshes skip GSM GPRS fallback (GPS only) until the call ends.
 - The legacy Android app (`app/`) is unmaintained and kept as the wire-protocol reference.
 
 ## Project Structure
