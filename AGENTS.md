@@ -1,0 +1,95 @@
+# AGENTS.md
+
+## Project Overview
+
+**tATA (the Anti Theft Auto)** is a car anti-theft/tracking project with two parts:
+
+- **`pico/`** — Active, unfinished `#![no_std]` Rust rewrite of the Protector firmware for a Raspberry Pi Pico (RP2040) paired with a Waveshare Pico-SIM868 GSM/GPRS/GNSS module.
+- **`app/`** — Legacy Android Studio/Gradle companion app (*Watcher SMS*, 2014–2018). Keep it untouched unless explicitly asked; it defines the existing SMS wire format that `pico/` preserves for compatibility.
+
+## Repository Layout
+
+- `pico/Cargo.toml` — Cargo workspace (`resolver = "3"`, members: `app`, `pico-lib`).
+- `pico/app/` (`tATA-pico`) — RP2040 firmware binary built for `thumbv6m-none-eabi` (configured in `pico/app/.cargo/config.toml`). Uses `embassy-rp`, `embassy-executor`, `embassy-time`, `embassy-sync`, `atat`, `defmt`/`defmt-rtt`, `panic-probe`, and a 4 KiB `embedded_alloc::LlffHeap`.
+- `pico/pico-lib/` — `#![no_std]` + `extern crate alloc` library containing:
+  - `at.rs` — `PicoHW` hardware abstraction trait, `NoResponse`, and test mocks (`ClientMock`, `PicoMock`, `cmd_serialization_tests!`).
+  - `urc.rs` — `Urc` enum of all unsolicited result codes.
+  - `network.rs`, `call.rs`, `sms.rs`, `gps.rs`, `gsm.rs`, `battery.rs`, `location.rs` — SIM868 AT command structs, parsers, and async helpers.
+  - `hexstr.rs` — UTF-8/UTF-16 (UCS2) hex string encoding/decoding (`UCS2HexString<N>`).
+  - `poro.rs` — `Protector` / `Watcher` wire serialization (`MachineDumper` / `MachineParser`) and human-readable formatting (`ProtectorHuman` / `WatcherHuman`).
+  - `service.rs` — `Service`, `Configuration`, `DeviceStatus`, and SMS/call/location/parking business logic.
+  - `utils.rs` — Haversine distance, accuracy estimation, `send_command_logged`, and conversion helpers.
+- `pico/machine-derive/` — Proc-macro crate implementing `#[derive(MachineDumper, MachineParser)]` for named-field structs. Used as a path dependency by `pico-lib` (not listed in `pico/Cargo.toml` workspace members).
+- `app/` — Legacy Android modules: `TataPOJO` (Java wire protocol via `Parizer.java`), `WatcherCommon`, `WatcherSMS`, `About`.
+- `docs/` — Contains `download-pdfs.sh` (run via `make init-docs`) to fetch gitignored SIM800/SIM868 PDFs locally:
+  - `SIM800_Series_AT_Command_Manual_V1.11.pdf`
+  - `SIM800_Series_GSM_Location_Application_Note_V1.03.pdf`
+  - `SIM868_Series_GNSS_Application_Note_V1.02.pdf`
+  - `SIM868_Series_Hardware_Design_V1.07.pdf`
+  Additional doc links live in `pico/README.md`.
+
+## Build, Test, and Format Commands
+
+All Rust crates use **Rust edition 2024**. `rust-toolchain.toml` configures components `rustfmt`, `rustc-dev`, and target `thumbv6m-none-eabi`.
+
+CI (`.github/workflows/rust.yaml`) runs these exact checks:
+
+```shell
+# Build RP2040 firmware
+cd pico/app && cargo build
+
+# Run unit and async tests on the host
+cd pico/pico-lib && cargo test
+
+# Check formatting across the pico workspace
+cd pico && cargo fmt --check
+```
+
+Useful extras:
+
+```shell
+# Run a single test with output
+cd pico/pico-lib && RUST_BACKTRACE=1 cargo test <test_name> -- --nocapture
+
+# Flash and run on hardware via probe-rs (default runner in pico/app/.cargo/config.toml)
+cd pico/app && cargo run
+
+# Attach probe-rs logs
+probe-rs attach --chip RP2040 pico/target/thumbv6m-none-eabi/debug/tATA-pico
+```
+
+- `pico/app/Cargo.toml` sets `test = false`, `doctest = false`, `bench = false`. Add unit and async tests in `pico/pico-lib`.
+
+## Conventions & Architecture
+
+### `no_std` and Memory
+- Keep `pico-lib` and `pico/app` strictly `#![no_std]` (using `alloc` where needed). Gate `std` strictly behind `#[cfg(test)]`.
+- Use `defmt` for logging (`#[derive(Format)]`), `libm` for floating-point math, `fasttime` for UTC timestamps, and `atat::heapless` fixed-capacity buffers for AT/URC structs.
+- `pico/app` uses a 4 KiB heap (`HEAP_SIZE` in `main.rs`); avoid unnecessary heap allocations in hot paths or long-lived state.
+
+### Hardware & AT Command Abstraction
+- Write `pico-lib` async logic generically over `T: atat::asynch::AtatClient, U: crate::at::PicoHW` so it stays host-testable using `at::tests::ClientMock` and `at::tests::PicoMock`.
+- Send AT commands via `utils::send_command_logged`.
+- When adding AT commands, comment the corresponding SIM800/SIM868 manual section (matching existing files) and add both serialization tests (`cmd_serialization_tests!`) and response parsing tests.
+- Register every expected Unsolicited Result Code in `urc::Urc` (`pico/pico-lib/src/urc.rs`); `atat` requires all URCs to be declared.
+- SMS handling uses UCS2 (UTF-16 big-endian hex) encoding via `hexstr::UCS2HexString<N>`.
+- Check the PDFs in `docs/` (when present) or the WaveShare/SIMCom links in `pico/README.md` before guessing AT command syntax, timeouts, or response formats.
+
+### Wire Protocol Compatibility (`poro.rs`)
+- `pico/pico-lib/src/poro.rs` must stay wire-compatible with `app/TataPOJO/src/main/java/com/tomicooler/tata/Parizer.java`. Do not alter struct field order, enum integer mappings, delimiters/escaping (` `, `_`, `*`, `;`, `t`, `f`), base-36 encoding, or precision constants (`F32_PRECISION = 1_000_000`, `F64_PRECISION = 10_000_000_000`) unless explicitly asked to make a breaking protocol change.
+- Incoming SMS commands use `<prefix>/<command>/<password>`:
+  - `$tATA` — human-readable (`WatcherHuman`: `location`, `call`, `park on`, `park off`, `service on`, `service off`)
+  - `$TATA` — machine-encoded (`WatcherMachine`)
+- Outgoing machine SMS responses use `$tATA/<serialized Protector>` (expected by `app/WatcherSMS/.../SmsIntentService.java`).
+
+### RP2040 Hardware Details (`pico/app/src/main.rs`)
+- Pins: LED `PIN_25`, SIM868 PWRKEY `PIN_14`, UART0 TX `PIN_0` / RX `PIN_1`, ADC `PIN_26` + internal temp sensor.
+- Watchdog: 6000 ms timeout, fed every 2000 ms by `watchdog_task`.
+- Known WIP items: placeholder config values (`+36301234567`, `12345`) in `main.rs`, missing persistence layer for `Configuration`/`DeviceStatus`, GPS-to-GSM fallback not yet wired into `Service::refresh`, PWRKEY power-off sequence commented out in `main.rs`, and a copied `millis_to_datetime` helper waiting on `embassy-rp` 0.9 → 0.10.
+
+## Secrets & Safety
+- Never commit real phone numbers, SIM PINs, APNs with credentials, `google-services.json`, `api_keys.xml`, or `phonenum.h` (`.gitignore` already ignores `phonenum.h`).
+
+## Verification After Changes
+- For Rust changes under `pico/`, run `cd pico/pico-lib && cargo test`, `cd pico/app && cargo build`, and `cd pico && cargo fmt --check`.
+- Leave `app/` untouched unless the task specifically targets the legacy Android app.

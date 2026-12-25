@@ -1,6 +1,6 @@
 # the Anti Theft Auto
 
-This is tATA on Raspberry [Pico Sim868-GSM/GPRS/GNS](https://www.waveshare.com/wiki/Pico-SIM868-GSM/GPRS/GNSS).
+This is tATA on Raspberry [Pico Sim868-GSM/GPRS/GNSS](https://www.waveshare.com/wiki/Pico-SIM868-GSM/GPRS/GNSS).
 
 ## What is tATA?
 
@@ -22,13 +22,24 @@ A pre-built apk can be downloaded from here: [WatcherSMS](https://github.com/tom
 NOTE. Work in Progress:
 
 - learning Rust on the way
-- pico app does nothing yet
+- the pico app wires up RTC alarms, URC handling, incoming calls, SMS command parsing/replies, watchdog feeding, and the core `Service` business logic stub (still missing persistence for configuration/status, GPS-to-GSM fallback wiring, and real config instead of placeholders)
 - cpp version with some Sim868 interfacing can be found on the [cpp-backup](https://github.com/tomicooler/tATA/tree/cpp-backup) branch
 
 ## Project structure
 
-- app: the tATA Watcher SMS android application.
-- pico: the tATA Protector application for Raspberry RP2040 micro controller written in Rust.
+- `app/`: the tATA Watcher SMS legacy android application.
+- `pico/`: the tATA Protector application for Raspberry RP2040 micro controller written in Rust (`app`, `pico-lib`, and `machine-derive`).
+- `docs/`: helper script (`download-pdfs.sh`) to fetch SIM800/SIM868 reference PDFs (ignored by git via `docs/.gitignore`).
+
+## Documentation
+
+Download the SIM800/SIM868 reference manuals and application notes into `docs/` with:
+
+```shell
+make init-docs
+```
+
+This runs [docs/download-pdfs.sh](docs/download-pdfs.sh), which fetches the AT command manual, GSM location application note, GNSS application note, and hardware design PDFs from Waveshare (skipping files that already exist). The downloaded PDFs are gitignored and can be used both for development and as local reference material for AI coding assistants. See also [pico/README.md](pico/README.md) for direct links and AT command notes.
 
 ## SMS commands
 
@@ -43,12 +54,15 @@ TODO: configuration by SMS commands.
 
 ## Development
 
-Building the uf2 file:
+Building and flashing the pico app:
 
 ```shell
 cd pico/app
 
-# default run is with probe-rs, uf2 can also be generated, see .cargo/config.yaml
+# build for thumbv6m-none-eabi
+cargo build
+
+# default run is with probe-rs, uf2 can also be generated, see .cargo/config.toml
 cargo run
 
 # attach to the app
@@ -66,11 +80,11 @@ cargo test
 # analyze
 cargo check
 
-# format
-cargo fmt
-
 # run a specific test case
 RUST_BACKTRACE=1 cargo test test_call_number -- --nocapture
+
+# format check (from pico/)
+cd .. && cargo fmt --check
 ```
 
 Reading the logs:
