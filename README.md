@@ -151,6 +151,10 @@ cargo run
 
 # attach to the app
 probe-rs attach --chip RP2040 ../target/thumbv6m-none-eabi/debug/tATA-pico
+
+# full flash erase (wipes firmware + stored config/status; resets to defaults on next boot)
+probe-rs erase --chip RP2040
+cargo run
 ```
 
 Running the tests, etc:
