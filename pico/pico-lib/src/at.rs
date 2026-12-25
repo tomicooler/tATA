@@ -94,7 +94,7 @@ pub mod tests {
         }
 
         async fn send<Cmd: AtatCmd>(&mut self, cmd: &Cmd) -> Result<Cmd::Response, atat::Error> {
-            let mut buffer = crate::at::tests::zeros();
+            let mut buffer = [0u8; 1024];
             let written = cmd.write(&mut buffer);
             let trimmed = core::str::from_utf8(&buffer[..written]).unwrap();
             self.sent_commands.push_back(AString::from(trimmed));

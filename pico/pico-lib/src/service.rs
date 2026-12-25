@@ -5,6 +5,7 @@ use alloc::string::ToString;
 use atat::heapless::String;
 use defmt::info;
 use libm::pow;
+use serde::{Deserialize, Serialize};
 
 use crate::call::call_number;
 use crate::location::Location;
@@ -13,9 +14,11 @@ use crate::poro::{
     Watcher, WatcherHuman, WatcherMachine,
 };
 use crate::sms::{SmsStat, read_sms, send_sms};
+use crate::store::Store;
 use crate::utils::{get_distance_in_meters, is_distance_big_enough, truncate_to_heapless};
 use crate::{battery, call, gps, location, network, sms};
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Configuration {
     // The phone number is used for alerting
     //  - call at start up (charge -> device restart -> call)
@@ -50,6 +53,7 @@ pub struct Configuration {
     pub keep_n_sms: u32,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DeviceStatus {
     pub last_big_location_change: i64,
     pub location: Option<Location>,
@@ -59,9 +63,91 @@ pub struct DeviceStatus {
 }
 
 pub struct Service {
-    // todo: persistence layer for cfg/status
     pub cfg: Configuration,
     pub status: DeviceStatus,
+}
+
+fn on_off(value: bool) -> &'static str {
+    if value { "on" } else { "off" }
+}
+
+fn parse_on_off(value: &str) -> Result<bool, &'static str> {
+    match value {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err("expected on/off"),
+    }
+}
+
+fn is_valid_phone(value: &str) -> bool {
+    if value.is_empty() || value.len() > 30 {
+        return false;
+    }
+    let digits = value.strip_prefix('+').unwrap_or(value);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+impl Configuration {
+    pub fn format_public_summary(&self) -> alloc::string::String {
+        format!(
+            "phone:{}\napn:{}\ndbg:{}\npolls:{}\nchecksecs:{}\nbat:{}\nbootcall:{}\nkeepsms:{}\nservice:{}",
+            self.phone_number.as_str(),
+            self.apn.as_str(),
+            on_off(self.debug_alerts),
+            self.locator_poll_count,
+            self.check_period_seconds,
+            on_off(self.battery_alerts),
+            on_off(self.call_after_boot),
+            self.keep_n_sms,
+            on_off(self.service_enabled),
+        )
+    }
+
+    fn apply_kv(&mut self, key: &str, value: &str) -> Result<(), &'static str> {
+        match key {
+            "phone" => {
+                if !is_valid_phone(value) {
+                    return Err("invalid phone");
+                }
+                self.phone_number = String::<30>::try_from(value).map_err(|_| "invalid phone")?;
+            }
+            "pass" => {
+                if value.is_empty() || value.contains('/') {
+                    return Err("invalid pass");
+                }
+                self.sms_password = String::<30>::try_from(value).map_err(|_| "invalid pass")?;
+            }
+            "apn" => {
+                self.apn = String::<50>::try_from(value).map_err(|_| "invalid apn")?;
+            }
+            "dbg" => self.debug_alerts = parse_on_off(value)?,
+            "bat" => self.battery_alerts = parse_on_off(value)?,
+            "bootcall" => self.call_after_boot = parse_on_off(value)?,
+            "polls" => {
+                let polls: u8 = value.parse().map_err(|_| "invalid polls")?;
+                if !(1..=60).contains(&polls) {
+                    return Err("polls out of range 1..60");
+                }
+                self.locator_poll_count = polls;
+            }
+            "checksecs" => {
+                let secs: u32 = value.parse().map_err(|_| "invalid checksecs")?;
+                if !(60..=3540).contains(&secs) {
+                    return Err("checksecs out of range 60..3540");
+                }
+                self.check_period_seconds = secs;
+            }
+            "keepsms" => {
+                let n: u32 = value.parse().map_err(|_| "invalid keepsms")?;
+                if !(1..=100).contains(&n) {
+                    return Err("keepsms out of range 1..100");
+                }
+                self.keep_n_sms = n;
+            }
+            _ => return Err("unknown config key"),
+        }
+        Ok(())
+    }
 }
 
 const FIVE_MINUTES_IN_MILLIS: u64 = 5 * 60 * 1_000;
@@ -76,7 +162,7 @@ impl Service {
     ) {
         info!("######### CONFIGURATION #########");
         info!("  phone_number: {}", &self.cfg.phone_number);
-        info!("  sms_password: {}", &self.cfg.sms_password);
+        info!("  sms_password: ***");
         info!("  apn: {}", &self.cfg.apn);
         info!("");
         info!("  service_enabled: {}", self.cfg.service_enabled);
@@ -141,18 +227,27 @@ impl Service {
         }
     }
 
-    pub async fn handle_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
+    pub async fn handle_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW, S: Store>(
         &mut self,
         client: &mut T,
         pico: &mut U,
+        store: &mut S,
         index: u32,
     ) {
         if let Ok(sms) = read_sms(client, pico, index).await {
             if sms.stat == SmsStat::ReceivedUnread {
-                let mut parts = sms.message.split('/');
-                let (Some(prefix), Some(command), Some(password), None) =
-                    (parts.next(), parts.next(), parts.next(), parts.next())
-                else {
+                let mut parts = sms.message.trim().split('/');
+                let (Some(prefix), Some(command)) = (parts.next(), parts.next()) else {
+                    return;
+                };
+
+                if prefix == "$tATA" && command == "config" {
+                    self.handle_config_sms(client, pico, store, sms.phone_number.as_str(), parts)
+                        .await;
+                    return;
+                }
+
+                let (Some(password), None) = (parts.next(), parts.next()) else {
                     return;
                 };
                 if self.cfg.sms_password != password {
@@ -216,13 +311,16 @@ impl Service {
                     };
 
                     if let Some(s) = w.service {
-                        self.cfg.service_enabled = s.value;
+                        if self.cfg.service_enabled != s.value {
+                            self.cfg.service_enabled = s.value;
+                            store.save_config(&self.cfg).await;
+                        }
                     }
 
                     let should_refresh = w.refresh.is_some_and(|r| r.value);
                     if should_refresh {
-                        self.update_battery(client, pico).await;
-                        self.refresh(client, pico).await;
+                        self.update_battery(client, pico, store).await;
+                        self.refresh(client, pico, store).await;
                     }
 
                     if let Some(p) = w.park {
@@ -235,6 +333,7 @@ impl Service {
                         } else {
                             self.clear_park_location();
                         }
+                        store.save_status(&self.status).await;
                     }
 
                     if should_refresh {
@@ -250,10 +349,75 @@ impl Service {
         }
     }
 
-    pub async fn update_battery<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
+    async fn handle_config_sms<
+        'a,
+        T: atat::asynch::AtatClient,
+        U: crate::at::PicoHW,
+        S: Store,
+        I: Iterator<Item = &'a str>,
+    >(
         &mut self,
         client: &mut T,
         pico: &mut U,
+        store: &mut S,
+        sender: &str,
+        mut parts: I,
+    ) {
+        let Some(password) = parts.next() else {
+            return;
+        };
+        if self.cfg.sms_password != password {
+            info!("invalid password");
+            return;
+        }
+        let Ok(phone_number) = String::<30>::try_from(sender) else {
+            info!("sender phone number too long");
+            return;
+        };
+
+        let mut next = self.cfg.clone();
+        let mut count = 0usize;
+        let mut error: Option<&'static str> = None;
+
+        for pair in parts.filter(|s| !s.is_empty()) {
+            let Some((key, value)) = pair.split_once(':') else {
+                error = Some("expected key:value");
+                break;
+            };
+            if let Err(e) = next.apply_kv(key, value) {
+                error = Some(e);
+                break;
+            }
+            count += 1;
+        }
+
+        if error.is_none() && count == 0 {
+            error = Some("empty config");
+        }
+
+        let reply = if let Some(err) = error {
+            info!("Service: config update rejected: {}", err);
+            format!("Config error: {}", err)
+        } else {
+            self.cfg = next;
+            store.save_config(&self.cfg).await;
+            self.cfg.format_public_summary()
+        };
+
+        send_sms(
+            client,
+            pico,
+            &phone_number,
+            &truncate_to_heapless::<160>(reply.as_str()),
+        )
+        .await;
+    }
+
+    pub async fn update_battery<T: atat::asynch::AtatClient, U: crate::at::PicoHW, S: Store>(
+        &mut self,
+        client: &mut T,
+        pico: &mut U,
+        store: &mut S,
     ) {
         info!("Service: trying to update battery");
         if let Some(b) = battery::get_battery(client, pico).await {
@@ -277,13 +441,15 @@ impl Service {
                     .await;
                 }
             }
+            store.save_status(&self.status).await;
         }
     }
 
-    pub async fn refresh<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
+    pub async fn refresh<T: atat::asynch::AtatClient, U: crate::at::PicoHW, S: Store>(
         &mut self,
         client: &mut T,
         pico: &mut U,
+        store: &mut S,
     ) {
         info!("Service: trying to update location");
 
@@ -396,6 +562,8 @@ impl Service {
                 self.status.last_big_location_change = new_location.unix_timestamp_millis;
             }
         }
+
+        store.save_status(&self.status).await;
     }
 
     async fn call_paired_phone<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
@@ -528,6 +696,7 @@ mod tests {
     use super::*;
     use crate::at::tests::{ClientMock, PicoMock};
     use crate::hexstr::encode_utf16_hex_string;
+    use crate::store::tests::StoreMock;
 
     fn test_service() -> Service {
         Service {
@@ -610,9 +779,13 @@ mod tests {
 
         client.results.push_back(Ok(b"+CBC: 0,20,3700\r\n"));
         push_sms_ok(&mut client);
-        service.update_battery(&mut client, &mut pico).await;
+        let mut store = StoreMock::default();
+        service
+            .update_battery(&mut client, &mut pico, &mut store)
+            .await;
 
         assert!((service.status.battery - 0.20).abs() < 1e-6);
+        assert_eq!(store.saved_statuses.len(), 1);
         assert_eq!(client.sent_commands.len(), 3);
         let expected_body: String<640> =
             encode_utf16_hex_string(b"Battery alert 20.00 %!").unwrap();
@@ -625,7 +798,9 @@ mod tests {
         client.sent_commands.clear();
         pico.uptime_millis += 60 * 60 * 1000;
         client.results.push_back(Ok(b"+CBC: 0,15,3600\r\n"));
-        service.update_battery(&mut client, &mut pico).await;
+        service
+            .update_battery(&mut client, &mut pico, &mut store)
+            .await;
 
         assert!((service.status.battery - 0.15).abs() < 1e-6);
         assert_eq!(client.sent_commands.len(), 1);
@@ -636,27 +811,34 @@ mod tests {
     async fn test_handle_sms_wrong_password_and_extra_slash_ignored() {
         let mut service = test_service();
         let mut pico = PicoMock::default();
+        let mut store = StoreMock::default();
 
         for body in ["$tATA/service off/wrong", "$tATA/service off/12345/extra"] {
             let resp = cmgr_response("REC UNREAD", "+36301234567", body);
             let mut client = ClientMock::default();
             client.results.push_back(Ok(resp.as_bytes()));
-            service.handle_sms(&mut client, &mut pico, 1).await;
+            service
+                .handle_sms(&mut client, &mut pico, &mut store, 1)
+                .await;
             assert!(service.cfg.service_enabled);
             assert_eq!(client.sent_commands.len(), 1);
         }
+        assert!(store.saved_configs.is_empty());
     }
 
     #[tokio::test]
     async fn test_handle_sms_too_long_sender_does_not_panic() {
         let mut service = test_service();
         let mut pico = PicoMock::default();
+        let mut store = StoreMock::default();
         let long_sender = "+3630123456789012345678901234567890";
         let resp = cmgr_response("REC UNREAD", long_sender, "$tATA/service off/12345");
         let mut client = ClientMock::default();
         client.results.push_back(Ok(resp.as_bytes()));
 
-        service.handle_sms(&mut client, &mut pico, 1).await;
+        service
+            .handle_sms(&mut client, &mut pico, &mut store, 1)
+            .await;
         assert!(service.cfg.service_enabled);
     }
 
@@ -670,25 +852,114 @@ mod tests {
             unix_timestamp_millis: 1_767_300_000_000,
         });
         let mut pico = PicoMock::default();
+        let mut store = StoreMock::default();
 
         let off_resp = cmgr_response("REC UNREAD", "+36301234567", "$tATA/service off/12345");
         let mut client = ClientMock::default();
         client.results.push_back(Ok(off_resp.as_bytes()));
-        service.handle_sms(&mut client, &mut pico, 1).await;
+        service
+            .handle_sms(&mut client, &mut pico, &mut store, 1)
+            .await;
         assert!(!service.cfg.service_enabled);
+        assert_eq!(store.saved_configs.len(), 1);
 
         let park_on = cmgr_response("REC UNREAD", "+36301234567", "$tATA/park on/12345");
         let mut client = ClientMock::default();
         client.results.push_back(Ok(park_on.as_bytes()));
-        service.handle_sms(&mut client, &mut pico, 2).await;
+        service
+            .handle_sms(&mut client, &mut pico, &mut store, 2)
+            .await;
         let park = service.status.park_location.unwrap();
         assert_eq!(park.accuracy, MINIMUM_PARK_LOCATION_ACCURACY_IN_METERS);
+        assert_eq!(store.saved_statuses.len(), 1);
 
         let park_off = cmgr_response("REC UNREAD", "+36301234567", "$tATA/park off/12345");
         let mut client = ClientMock::default();
         client.results.push_back(Ok(park_off.as_bytes()));
-        service.handle_sms(&mut client, &mut pico, 3).await;
+        service
+            .handle_sms(&mut client, &mut pico, &mut store, 3)
+            .await;
         assert!(service.status.park_location.is_none());
+        assert_eq!(store.saved_statuses.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_handle_config_sms_updates_persists_and_replies_without_password() {
+        let mut service = test_service();
+        let mut pico = PicoMock::default();
+        let mut store = StoreMock::default();
+
+        // Trailing slash omitted intentionally.
+        let body = "$tATA/config/12345/phone:+36307654321/pass:98765/apn:internet/dbg:off/polls:15/checksecs:300/bat:off/bootcall:off/keepsms:5";
+        let resp = cmgr_response("REC UNREAD", "+36301234567", body);
+        let mut client = ClientMock::default();
+        client.results.push_back(Ok(resp.as_bytes()));
+        push_sms_ok(&mut client);
+
+        service
+            .handle_sms(&mut client, &mut pico, &mut store, 1)
+            .await;
+
+        assert_eq!(service.cfg.phone_number.as_str(), "+36307654321");
+        assert_eq!(service.cfg.sms_password.as_str(), "98765");
+        assert_eq!(service.cfg.apn.as_str(), "internet");
+        assert!(!service.cfg.debug_alerts);
+        assert_eq!(service.cfg.locator_poll_count, 15);
+        assert_eq!(service.cfg.check_period_seconds, 300);
+        assert!(!service.cfg.battery_alerts);
+        assert!(!service.cfg.call_after_boot);
+        assert_eq!(service.cfg.keep_n_sms, 5);
+        assert_eq!(store.saved_configs.len(), 1);
+
+        let expected_reply = "phone:+36307654321\napn:internet\ndbg:off\npolls:15\nchecksecs:300\nbat:off\nbootcall:off\nkeepsms:5\nservice:on";
+        assert!(!expected_reply.contains("98765"));
+        let expected_hex: String<640> = encode_utf16_hex_string(expected_reply.as_bytes()).unwrap();
+        assert_eq!(
+            client.sent_commands[2],
+            format!("{}\x1a", expected_hex.as_str())
+        );
+
+        // Old password must now be rejected.
+        let bad = cmgr_response("REC UNREAD", "+36301234567", "$tATA/config/12345/dbg:on/");
+        let mut client = ClientMock::default();
+        client.results.push_back(Ok(bad.as_bytes()));
+        service
+            .handle_sms(&mut client, &mut pico, &mut store, 2)
+            .await;
+        assert!(!service.cfg.debug_alerts);
+        assert_eq!(client.sent_commands.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_handle_config_sms_rejects_atomically() {
+        let mut service = test_service();
+        let original = service.cfg.clone();
+        let mut pico = PicoMock::default();
+        let mut store = StoreMock::default();
+
+        for body in [
+            "$tATA/config/12345/dbg:off/polls:99/",
+            "$tATA/config/12345/parkdet:off/",
+            "$tATA/config/12345/checksecs:10/",
+            "$tATA/config/12345/phone:abc/",
+            "$tATA/config/12345/",
+        ] {
+            let resp = cmgr_response("REC UNREAD", "+36301234567", body);
+            let mut client = ClientMock::default();
+            client.results.push_back(Ok(resp.as_bytes()));
+            push_sms_ok(&mut client);
+            service
+                .handle_sms(&mut client, &mut pico, &mut store, 1)
+                .await;
+            assert_eq!(service.cfg, original);
+            assert!(store.saved_configs.is_empty());
+            assert!(
+                client
+                    .sent_commands
+                    .iter()
+                    .any(|c| c.starts_with("AT+CMGS="))
+            );
+        }
     }
 
     #[tokio::test]
@@ -698,6 +969,7 @@ mod tests {
             uptime_millis: 1_767_300_000_000,
             ..Default::default()
         };
+        let mut store = StoreMock::default();
 
         // 1. Initial fix at 2026-01-01 12:00:00
         let fix1 = b"+CGNSINF: 1,1,20260101120000.000,47.000000,19.000000,100.0,0.0,0.0,1,,1.0,2.0,1.0,,8,6,2,,40,5.0,5.0\r\n";
@@ -705,9 +977,10 @@ mod tests {
         client.results.push_back(Ok(b""));
         client.results.push_back(Ok(fix1));
         client.results.push_back(Ok(b""));
-        service.refresh(&mut client, &mut pico).await;
+        service.refresh(&mut client, &mut pico, &mut store).await;
         assert!(service.status.park_location.is_none());
         assert!(service.status.location.is_some());
+        assert_eq!(store.saved_statuses.len(), 1);
 
         // 2. Stationary fix 30 minutes later -> detects parking and sends debug SMS
         let fix2 = b"+CGNSINF: 1,1,20260101123000.000,47.000000,19.000000,100.0,0.0,0.0,1,,1.0,2.0,1.0,,8,6,2,,40,5.0,5.0\r\n";
@@ -716,8 +989,9 @@ mod tests {
         client.results.push_back(Ok(fix2));
         client.results.push_back(Ok(b""));
         push_sms_ok(&mut client);
-        service.refresh(&mut client, &mut pico).await;
+        service.refresh(&mut client, &mut pico, &mut store).await;
         assert!(service.status.park_location.is_some());
+        assert_eq!(store.saved_statuses.len(), 2);
         assert!(
             client
                 .sent_commands
@@ -734,9 +1008,10 @@ mod tests {
         push_sms_ok(&mut client);
         client.results.push_back(Ok(b"")); // ATD
         client.results.push_back(Ok(b"")); // AT+CHUP;
-        service.refresh(&mut client, &mut pico).await;
+        service.refresh(&mut client, &mut pico, &mut store).await;
 
         assert!(service.status.park_location.is_none());
+        assert_eq!(store.saved_statuses.len(), 3);
         assert_eq!(service.status.last_big_location_change, 1_767_271_200_000);
         assert!(
             client
@@ -761,6 +1036,7 @@ mod tests {
             uptime_millis: 1_670_932_941_000,
             ..Default::default()
         };
+        let mut store = StoreMock::default();
         let mut client = ClientMock::default();
         // GPS returns no fix
         client.results.push_back(Ok(b"")); // AT+CGNSPWR=1
@@ -783,12 +1059,13 @@ mod tests {
         client.results.push_back(Ok(b"")); // AT+SAPBR close
         client.results.push_back(Ok(b"")); // AT+CGATT=0
 
-        service.refresh(&mut client, &mut pico).await;
+        service.refresh(&mut client, &mut pico, &mut store).await;
 
         let loc = service.status.location.unwrap();
         assert_eq!(loc.latitude, 46.7624859);
         assert_eq!(loc.longitude, 18.6304591);
         assert!(loc.accuracy > 2000.0);
         assert_eq!(loc.unix_timestamp_millis, 1_670_932_941_000);
+        assert_eq!(store.saved_statuses.len(), 1);
     }
 }

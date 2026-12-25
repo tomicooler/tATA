@@ -9,6 +9,9 @@ libm = "0.2.16"
 fasttime = { version = "0.3", default-features = false }
 atat = { version = "0.25.0", features = ["defmt", "heapless"] }
 defmt = "1.2.0"
+heapless = { version = "0.9", default-features = false, features = ["serde"] }
+serde = { version = "1.0", default-features = false, features = ["derive"] }
+postcard = { version = "1.1", default-features = false }
 
 [dev-dependencies]
 embedded-io-async = "0.7.0"

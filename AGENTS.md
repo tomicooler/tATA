@@ -17,7 +17,8 @@
   - `network.rs`, `call.rs`, `sms.rs`, `gps.rs`, `gsm.rs`, `battery.rs`, `location.rs` — SIM868 AT command structs, parsers, and async helpers.
   - `hexstr.rs` — UTF-8/UTF-16 (UCS2) hex string encoding/decoding (`UCS2HexString<N>`).
   - `poro.rs` — `Protector` / `Watcher` wire serialization (`MachineDumper` / `MachineParser`) and human-readable formatting (`ProtectorHuman` / `WatcherHuman`).
-  - `service.rs` — `Service`, `Configuration`, `DeviceStatus`, and SMS/call/location/parking business logic.
+  - `service.rs` — `Service`, `Configuration`, `DeviceStatus`, and SMS/call/location/parking/config business logic.
+  - `store.rs` — `Store` trait, versioned `postcard` encode/decode helpers, and `StoreMock` for host tests.
   - `utils.rs` — Haversine distance, accuracy estimation, `send_command_logged`, and conversion helpers.
 - `pico/machine-derive/` — Proc-macro crate implementing `#[derive(MachineDumper, MachineParser)]` for named-field structs. Used as a path dependency by `pico-lib` (not listed in `pico/Cargo.toml` workspace members).
 - `app/` — Legacy Android modules: `TataPOJO` (Java wire protocol via `Parizer.java`), `WatcherCommon`, `WatcherSMS`, `About`.
@@ -85,7 +86,8 @@ probe-rs attach --chip RP2040 pico/target/thumbv6m-none-eabi/debug/tATA-pico
 ### RP2040 Hardware Details (`pico/app/src/main.rs`)
 - Pins: LED `PIN_25`, SIM868 PWRKEY `PIN_14`, UART0 TX `PIN_0` / RX `PIN_1`, ADC `PIN_26` + internal temp sensor.
 - Watchdog: 6000 ms timeout, fed every 2000 ms by `watchdog_task`.
-- Known WIP items: placeholder config values (`+36301234567`, `12345`, `online`) in `main.rs` and missing persistence layer for `Configuration`/`DeviceStatus`.
+- Persistent storage: last 64 KiB of flash (`STORAGE` `0x101F0000..0x10200000` in `pico/app/memory.x`) via `FlashStore` / `sequential-storage` (`MapStorage`, `postcard` versioned records for `Configuration` and `DeviceStatus`). Default config values (`+36301234567`, `12345`, `online`) are written on blank flash and configurable at runtime via `$tATA/config/<password>/...`.
+- Remaining minor gaps: `keep_n_sms` is stored/configurable but old-SMS pruning is not yet implemented; `AT+CIFSR` in `gsm.rs` has a timeout debug note; `call_number` blocks the main loop for 5 minutes during a call.
 
 ## Secrets & Safety
 - Never commit real phone numbers, SIM PINs, APNs with credentials, `google-services.json`, `api_keys.xml`, or `phonenum.h` (`.gitignore` already ignores `phonenum.h`).
