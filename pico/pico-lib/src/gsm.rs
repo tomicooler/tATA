@@ -46,11 +46,12 @@ pub struct AtBringUpWirelessConnectionExecute;
 
 // 8.2.11 AT+CIFSR Get Local IP Address
 // AT+CIFSR
+// NOTE: Returns only `<IP address>\r\n` without trailing `OK`, so `atat::DefaultDigester`
+// times out on this command. Prefer `AT+SAPBR=2,1` (`AtQueryBearerWrite`) for bearer IP.
 #[derive(Clone, Debug, Format, AtatCmd)]
 #[at_cmd("+CIFSR", GetLocalIPAddressResponse)]
 pub struct AtGetLocalIPAddressExecute;
 
-// TODO: parsing issue
 #[derive(Debug, Format, Clone, AtatResp, PartialEq, Default)]
 pub struct GetLocalIPAddressResponse {
     pub address: String<50>,
@@ -80,6 +81,26 @@ pub enum CmdType {
     QueryBearer = 2,
     SetBearerParameters = 3,
     GetBearerParameters = 4,
+}
+
+// 9.2.1 AT+SAPBR=2,<cid> Query Bearer
+#[derive(Clone, Debug, Format, AtatCmd)]
+#[at_cmd("+SAPBR", QueryBearerResponse, timeout_ms = 5000)]
+pub struct AtQueryBearerWrite {
+    pub cmd_type: CmdType,
+    pub cid: u8,
+}
+
+// +SAPBR: <cid>,<Status>,<IP_Addr>
+// Status: 0 = Connecting, 1 = Connected, 2 = Closing, 3 = Closed
+#[derive(Debug, Format, Clone, AtatResp, PartialEq, Default)]
+pub struct QueryBearerResponse {
+    #[at_arg(position = 0)]
+    pub cid: u8,
+    #[at_arg(position = 1)]
+    pub status: u8,
+    #[at_arg(position = 2)]
+    pub ip_addr: Option<String<32>>,
 }
 
 // SIM800_Series_GSM_Location_Application_Note_V1.03.pdf
@@ -112,7 +133,7 @@ pub enum Para {
 // 2.1 AT+CLBS Base station Location
 // AT+CLBS=<type>,<cid>,[[<longitude>,<latitude>],[<lon_type>]]
 #[derive(Clone, Debug, Format, AtatCmd)]
-#[at_cmd("+CLBS", BaseStationLocationResponseType4)] // NOTE: only type 4 response is implemented
+#[at_cmd("+CLBS", BaseStationLocationResponseType4, timeout_ms = 20000)] // NOTE: only type 4 response is implemented
 pub struct AtBaseStationLocationWrite {
     pub type_: LocationType,
     pub cid: u8,
@@ -143,9 +164,9 @@ pub struct BaseStationLocationResponseType4 {
     #[at_arg(position = 3)]
     pub accuracy: Option<f64>,
     #[at_arg(position = 4)]
-    pub date: Bytes<8>,           // YY/MM/DD (per SIM800 GSM Location App Note §3.2)
+    pub date: Option<Bytes<8>>,   // YY/MM/DD (per SIM800 GSM Location App Note §3.2)
     #[at_arg(position = 5)]
-    pub time: Bytes<8>,           // HH:MM:SS
+    pub time: Option<Bytes<8>>,   // HH:MM:SS
 }
 
 #[derive(Debug, Format, Clone, PartialEq, AtatEnum, Default)]
@@ -178,9 +199,6 @@ pub async fn get_gsm_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
     apn: &str,
 ) -> Option<location::Location> {
     let mut loc: Option<location::Location> = None;
-    let Ok(apn_50) = String::<50>::try_from(apn) else {
-        return loc;
-    };
     let Ok(apn_64) = String::<64>::try_from(apn) else {
         return loc;
     };
@@ -212,53 +230,8 @@ pub async fn get_gsm_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
         .ok();
     };
 
-    if send_command_logged(
-        client,
-        &AtSetApnWrite {
-            apn: apn_50,
-            user_name: None,
-            password: None,
-        },
-        "AtSetApnWrite",
-    )
-    .await
-    .is_err()
-    {
-        detach(client).await;
-        return loc;
-    }
-
-    if send_command_logged(
-        client,
-        &AtBringUpWirelessConnectionExecute,
-        "AtBringUpWirelessConnectionExecute",
-    )
-    .await
-    .is_err()
-    {
-        detach(client).await;
-        return loc;
-    }
-
-    // Only after PDP context is activated, local IP address can be obtained by AT+CIFSR,
-    // otherwise it will respond ERROR. To see the status use AT+CIPSTATUS command.
-    // TODO: debug. I get timeout error.
-    pico.sleep(5000).await;
-
-    match send_command_logged(
-        client,
-        &AtGetLocalIPAddressExecute,
-        "AtGetLocalIPAddressExecute",
-    )
-    .await
-    {
-        Ok(v) => info!("   OK {:?}", v),
-        Err(_) => {
-            detach(client).await;
-            return loc;
-        }
-    }
-
+    // Per SIM800 GSM Location App Note §3.1-3.2, AT+CLBS uses the AT+SAPBR bearer
+    // (not the AT+CSTT / AT+CIICR / AT+CIFSR TCP/IP stack).
     if send_command_logged(
         client,
         &AtSetBearerWrite {
@@ -325,6 +298,30 @@ pub async fn get_gsm_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
         .ok();
     };
 
+    match send_command_logged(
+        client,
+        &AtQueryBearerWrite {
+            cmd_type: CmdType::QueryBearer,
+            cid: 1,
+        },
+        "AtQueryBearerWrite",
+    )
+    .await
+    {
+        Ok(v) if v.status == 1 => info!("   Bearer connected: {:?}", v),
+        Ok(v) => {
+            info!("   Bearer not connected: {:?}", v);
+            deactivate(client).await;
+            detach(client).await;
+            return loc;
+        }
+        Err(_) => {
+            deactivate(client).await;
+            detach(client).await;
+            return loc;
+        }
+    }
+
     if send_command_logged(
         client,
         &AtBaseStationLocationConfWrite {
@@ -366,39 +363,44 @@ pub async fn get_gsm_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
                     continue;
                 };
 
-                let date = bytes_to_string(&resp.date);
-                let time = bytes_to_string(&resp.time);
-                let date_str = date.as_str();
-                let time_str = time.as_str();
-                let unix_timestamp_millis = if date_str.is_ascii()
-                    && date_str.len() >= 8
-                    && time_str.is_ascii()
-                    && time_str.len() >= 8
-                {
-                    // SIM800/SIM868 AT+CLBS=4,1 returns YY/MM/DD (e.g. "14/11/03" = 2014-11-03).
-                    let yy = &date_str[0..2];
-                    let month = &date_str[3..5];
-                    let day = &date_str[6..8];
-                    let hour = &time_str[0..2];
-                    let minute = &time_str[3..5];
-                    let second = &time_str[6..8];
+                let unix_timestamp_millis = match (resp.date.as_ref(), resp.time.as_ref()) {
+                    (Some(date_bytes), Some(time_bytes)) => {
+                        let date = bytes_to_string(date_bytes);
+                        let time = bytes_to_string(time_bytes);
+                        let date_str = date.as_str();
+                        let time_str = time.as_str();
+                        if date_str.is_ascii()
+                            && date_str.len() >= 8
+                            && time_str.is_ascii()
+                            && time_str.len() >= 8
+                        {
+                            // SIM800/SIM868 AT+CLBS=4,1 returns YY/MM/DD (e.g. "14/11/03" = 2014-11-03).
+                            let yy = &date_str[0..2];
+                            let month = &date_str[3..5];
+                            let day = &date_str[6..8];
+                            let hour = &time_str[0..2];
+                            let minute = &time_str[3..5];
+                            let second = &time_str[6..8];
 
-                    let datetime = DateTime {
-                        date: Date {
-                            year: 2000 + yy.parse::<i32>().unwrap_or_default(),
-                            month: month.parse().unwrap_or_default(),
-                            day: day.parse().unwrap_or_default(),
-                        },
-                        time: fasttime::Time {
-                            hour: hour.parse().unwrap_or_default(),
-                            minute: minute.parse().unwrap_or_default(),
-                            second: second.parse().unwrap_or_default(),
-                            nanosecond: 0,
-                        },
-                    };
-                    (datetime.unix_timestamp_nanos() / 1_000_000) as i64
-                } else {
-                    0
+                            let datetime = DateTime {
+                                date: Date {
+                                    year: 2000 + yy.parse::<i32>().unwrap_or_default(),
+                                    month: month.parse().unwrap_or_default(),
+                                    day: day.parse().unwrap_or_default(),
+                                },
+                                time: fasttime::Time {
+                                    hour: hour.parse().unwrap_or_default(),
+                                    minute: minute.parse().unwrap_or_default(),
+                                    second: second.parse().unwrap_or_default(),
+                                    nanosecond: 0,
+                                },
+                            };
+                            (datetime.unix_timestamp_nanos() / 1_000_000) as i64
+                        } else {
+                            0
+                        }
+                    }
+                    _ => 0,
                 };
 
                 loc = Some(location::Location {
@@ -494,6 +496,13 @@ mod tests {
             },
             "AT+SAPBR=0,1\r",
         ),
+        test_at_query_bearer_write: (
+            AtQueryBearerWrite {
+                cmd_type: CmdType::QueryBearer,
+                cid: 1,
+            },
+            "AT+SAPBR=2,1\r",
+        ),
         test_at_base_station_conf_write: (
             AtBaseStationLocationConfWrite {
                 operate: Operate::Set,
@@ -544,13 +553,41 @@ mod tests {
                 longitude: Some(18.6304591),
                 latitude: Some(46.7624859),
                 accuracy: Some(550.0),
-                date: date,
-                time: time,
+                date: Some(date),
+                time: Some(time),
             },
             cmd.parse(Ok(
                 b"+CLBS: 0,18.6304591,46.7624859,550,12/12/22,12:02:21\r\n"
             ))
             .unwrap()
+        );
+
+        assert_eq!(
+            BaseStationLocationResponseType4 {
+                location_code: LocationCode::Failed,
+                longitude: None,
+                latitude: None,
+                accuracy: None,
+                date: None,
+                time: None,
+            },
+            cmd.parse(Ok(b"+CLBS: 1\r\n")).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_query_bearer_response() {
+        let cmd = AtQueryBearerWrite {
+            cmd_type: CmdType::QueryBearer,
+            cid: 1,
+        };
+        assert_eq!(
+            QueryBearerResponse {
+                cid: 1,
+                status: 1,
+                ip_addr: Some(String::try_from("10.89.193.1").unwrap()),
+            },
+            cmd.parse(Ok(b"+SAPBR: 1,1,\"10.89.193.1\"\r\n")).unwrap()
         );
     }
 
@@ -558,15 +595,13 @@ mod tests {
     async fn test_get_gsm_location() {
         let mut client = crate::at::tests::ClientMock::default();
         client.results.push_back(Ok("".as_bytes())); // GPRS On
-        client.results.push_back(Ok("".as_bytes())); // Set APN
-        client.results.push_back(Ok("".as_bytes())); // Bring up
-        client.results.push_back(Ok("100.95.173.97".as_bytes())); // Get Local IP
-        client.results.push_back(Ok("".as_bytes())); // Set Bearer APN
         client.results.push_back(Ok("".as_bytes())); // Set Bearer GPRS
+        client.results.push_back(Ok("".as_bytes())); // Set Bearer APN
         client.results.push_back(Ok("".as_bytes())); // Activate Bearer
+        client.results.push_back(Ok(b"+SAPBR: 1,1,\"10.89.193.1\"")); // Query Bearer
         client.results.push_back(Ok("".as_bytes())); // Set LBS Address (free version)
-        client.results.push_back(Ok("".as_bytes())); // Get Lat Long
-        client.results.push_back(Ok("".as_bytes())); // Get Lat Long
+        client.results.push_back(Ok("+CLBS: 1".as_bytes())); // Failed -> retry
+        client.results.push_back(Ok("".as_bytes())); // Parse error -> retry
         client.results.push_back(Ok(
             "+CLBS: 0,18.6304591,46.7624859,550,22/12/13,12:02:21".as_bytes()
         )); // location
@@ -575,29 +610,27 @@ mod tests {
 
         let mut pico = crate::at::tests::PicoMock::default();
         let loc1 = get_gsm_location(&mut client, &mut pico, 5, "online").await;
-        assert_eq!(13, client.sent_commands.len());
+        assert_eq!(11, client.sent_commands.len());
         assert_eq!("AT+CGATT=1\r", client.sent_commands.get(0).unwrap());
-        assert_eq!("AT+CSTT=\"online\"\r", client.sent_commands.get(1).unwrap());
-        assert_eq!("AT+CIICR\r", client.sent_commands.get(2).unwrap());
-        assert_eq!("AT+CIFSR\r", client.sent_commands.get(3).unwrap());
         assert_eq!(
             "AT+SAPBR=3,1,\"Contype\",\"GPRS\"\r",
-            client.sent_commands.get(4).unwrap()
+            client.sent_commands.get(1).unwrap()
         );
         assert_eq!(
             "AT+SAPBR=3,1,\"APN\",\"online\"\r",
-            client.sent_commands.get(5).unwrap()
+            client.sent_commands.get(2).unwrap()
         );
-        assert_eq!("AT+SAPBR=1,1\r", client.sent_commands.get(6).unwrap());
+        assert_eq!("AT+SAPBR=1,1\r", client.sent_commands.get(3).unwrap());
+        assert_eq!("AT+SAPBR=2,1\r", client.sent_commands.get(4).unwrap());
         assert_eq!(
             "AT+CLBSCFG=1,3,\"lbs-simcom.com:3002\"\r",
-            client.sent_commands.get(7).unwrap()
+            client.sent_commands.get(5).unwrap()
         );
+        assert_eq!("AT+CLBS=4,1\r", client.sent_commands.get(6).unwrap());
+        assert_eq!("AT+CLBS=4,1\r", client.sent_commands.get(7).unwrap());
         assert_eq!("AT+CLBS=4,1\r", client.sent_commands.get(8).unwrap());
-        assert_eq!("AT+CLBS=4,1\r", client.sent_commands.get(9).unwrap());
-        assert_eq!("AT+CLBS=4,1\r", client.sent_commands.get(10).unwrap());
-        assert_eq!("AT+SAPBR=0,1\r", client.sent_commands.get(11).unwrap());
-        assert_eq!("AT+CGATT=0\r", client.sent_commands.get(12).unwrap());
+        assert_eq!("AT+SAPBR=0,1\r", client.sent_commands.get(9).unwrap());
+        assert_eq!("AT+CGATT=0\r", client.sent_commands.get(10).unwrap());
         assert_eq!(
             location::Location {
                 latitude: 46.7624859,
@@ -608,11 +641,10 @@ mod tests {
             loc1.unwrap()
         );
 
-        assert_eq!(4, pico.sleep_calls.len());
-        assert_eq!(5000, *pico.sleep_calls.get(0).unwrap());
+        assert_eq!(3, pico.sleep_calls.len());
+        assert_eq!(1000, *pico.sleep_calls.get(0).unwrap());
         assert_eq!(1000, *pico.sleep_calls.get(1).unwrap());
         assert_eq!(1000, *pico.sleep_calls.get(2).unwrap());
-        assert_eq!(1000, *pico.sleep_calls.get(3).unwrap());
     }
 
     // TODO test error handling

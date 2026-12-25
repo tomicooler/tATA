@@ -1167,12 +1167,10 @@ mod tests {
         client.results.push_back(Ok(b"")); // AT+CGNSPWR=0
         // GSM fallback returns a valid cell fix
         client.results.push_back(Ok(b"")); // AT+CGATT=1
-        client.results.push_back(Ok(b"")); // AT+CSTT
-        client.results.push_back(Ok(b"")); // AT+CIICR
-        client.results.push_back(Ok(b"100.95.173.97")); // AT+CIFSR
         client.results.push_back(Ok(b"")); // AT+SAPBR Contype
         client.results.push_back(Ok(b"")); // AT+SAPBR APN
         client.results.push_back(Ok(b"")); // AT+SAPBR open
+        client.results.push_back(Ok(b"+SAPBR: 1,1,\"10.89.193.1\"")); // AT+SAPBR query
         client.results.push_back(Ok(b"")); // AT+CLBSCFG
         client
             .results
