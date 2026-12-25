@@ -1,8 +1,8 @@
 use atat::serde_at;
 use defmt::Format;
 use defmt::debug;
+use defmt::info;
 
-use alloc::format;
 use alloc::string::ToString;
 use atat::atat_derive::AtatCmd;
 use atat::atat_derive::AtatEnum;
@@ -294,7 +294,7 @@ pub async fn get_gps_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
         &AtGnssPowerControlWrite {
             mode: PowerMode::TurnOn,
         },
-        "AtGnssPowerControlWrite ON".to_string(),
+        "AtGnssPowerControlWrite ON",
     )
     .await
     .ok();
@@ -303,10 +303,11 @@ pub async fn get_gps_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
 
     for i in 0..max_retries {
         pico.sleep(1000).await;
+        info!("GPS attempt {}", i);
         match send_command_logged(
             client,
             &AtGnssNavigationInformationExecute,
-            format!("AtGnssNavigationInformationExecute {}", i),
+            "AtGnssNavigationInformationExecute",
         )
         .await
         {
@@ -323,7 +324,7 @@ pub async fn get_gps_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
                     &AtGnssPowerControlWrite {
                         mode: PowerMode::TurnOff,
                     },
-                    "AtGnssPowerControlWrite OFF".to_string(),
+                    "AtGnssPowerControlWrite OFF",
                 )
                 .await
                 .ok();
@@ -345,7 +346,7 @@ pub async fn get_gps_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
         &AtGnssPowerControlWrite {
             mode: PowerMode::TurnOff,
         },
-        "AtGnssPowerControlWrite OFF".to_string(),
+        "AtGnssPowerControlWrite OFF",
     )
     .await
     .ok();
@@ -363,7 +364,7 @@ pub async fn get_gps_unix_timestamp_millis<T: atat::asynch::AtatClient, U: crate
         &AtGnssPowerControlWrite {
             mode: PowerMode::TurnOn,
         },
-        "AtGnssPowerControlWrite ON".to_string(),
+        "AtGnssPowerControlWrite ON",
     )
     .await
     .ok();
@@ -372,10 +373,11 @@ pub async fn get_gps_unix_timestamp_millis<T: atat::asynch::AtatClient, U: crate
 
     for i in 0..max_retries {
         pico.sleep(1000).await;
+        info!("GPS attempt {}", i);
         match send_command_logged(
             client,
             &AtGnssNavigationInformationExecute,
-            format!("AtGnssNavigationInformationExecute {}", i),
+            "AtGnssNavigationInformationExecute",
         )
         .await
         {
@@ -392,7 +394,7 @@ pub async fn get_gps_unix_timestamp_millis<T: atat::asynch::AtatClient, U: crate
                         &AtGnssPowerControlWrite {
                             mode: PowerMode::TurnOff,
                         },
-                        "AtGnssPowerControlWrite OFF".to_string(),
+                        "AtGnssPowerControlWrite OFF",
                     )
                     .await
                     .ok();
@@ -408,7 +410,7 @@ pub async fn get_gps_unix_timestamp_millis<T: atat::asynch::AtatClient, U: crate
         &AtGnssPowerControlWrite {
             mode: PowerMode::TurnOff,
         },
-        "AtGnssPowerControlWrite OFF".to_string(),
+        "AtGnssPowerControlWrite OFF",
     )
     .await
     .ok();

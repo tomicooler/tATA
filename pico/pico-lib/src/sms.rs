@@ -1,6 +1,5 @@
 use defmt::Format;
 
-use alloc::string::ToString;
 use atat::AtatCmd;
 use atat::atat_derive::AtatCmd;
 use atat::atat_derive::AtatEnum;
@@ -225,7 +224,7 @@ pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
         &AtSelectSMSMessageFormatWrite {
             mode: MessageMode::Text,
         },
-        "AtSelectSMSMessageFormatWrite".to_string(),
+        "AtSelectSMSMessageFormatWrite",
     )
     .await
     .ok();
@@ -235,7 +234,7 @@ pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
         &AtSelectTECharsetWrite {
             chset: String::try_from("UCS2").unwrap(),
         },
-        "AtSelectTECharsetWrite".to_string(),
+        "AtSelectTECharsetWrite",
     )
     .await
     .ok();
@@ -249,7 +248,7 @@ pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
             ds: Some(DSMode::NoDSToTE),
             bfr: Some(BFRMode::TAFlushedToTE),
         },
-        "AtNewSMSMessageIndicationsWrite".to_string(),
+        "AtNewSMSMessageIndicationsWrite",
     )
     .await
     .ok();
@@ -269,7 +268,7 @@ pub async fn send_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
                 quoted: true,
             },
         },
-        "AtSMSSend".to_string(),
+        "AtSMSSend",
     )
     .await
     .ok();
@@ -281,7 +280,7 @@ pub async fn send_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
                 quoted: false,
             },
         },
-        "AtSMSData".to_string(),
+        "AtSMSData",
     )
     .await
     .ok();
@@ -300,7 +299,7 @@ pub async fn receive_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
                 index: i,
                 mode: None,
             },
-            "AtReadSMSMessagesWrite".to_string(),
+            "AtReadSMSMessagesWrite",
         )
         .await
         {
@@ -326,7 +325,7 @@ pub async fn read_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
             index: index,
             mode: None,
         },
-        "AtReadSMSMessagesWrite".to_string(),
+        "AtReadSMSMessagesWrite",
     )
     .await
     {

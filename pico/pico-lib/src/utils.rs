@@ -100,15 +100,15 @@ impl From<atat::serde_at::de::Error> for AtatError {
 pub async fn send_command_logged<T: atat::asynch::AtatClient, U: atat::AtatCmd>(
     client: &mut T,
     command: &U,
-    context: String,
+    context: &str,
 ) -> Result<<U as atat::AtatCmd>::Response, atat::Error> {
-    info!("SENDING COMMAND: {}", context.as_str());
+    info!("SENDING COMMAND: {}", context);
     let r = client.send(command).await;
     match r.as_ref() {
         Ok(_) => info!("  OK"), // TODO: {:?}, v ?
         Err(e) => info!("  ERROR: {:?}", e),
     }
-    return r;
+    r
 }
 
 #[cfg(test)]

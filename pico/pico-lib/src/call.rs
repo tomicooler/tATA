@@ -1,5 +1,3 @@
-use alloc::format;
-use alloc::string::ToString;
 use atat::AtatCmd;
 use atat::atat_derive::AtatCmd;
 use atat::atat_derive::AtatEnum;
@@ -39,10 +37,13 @@ impl<'a> AtatCmd for AtDialNumber {
     type Response = NoResponse;
 
     fn write(&self, buf: &mut [u8]) -> usize {
-        let formatted = format!("ATD{},i;\r", self.number);
-        let cmd = formatted.as_bytes();
-        let len = cmd.len();
-        buf[..len].copy_from_slice(cmd);
+        const PREFIX: &[u8] = b"ATD";
+        const SUFFIX: &[u8] = b",i;\r";
+        let number = self.number.as_bytes();
+        let len = PREFIX.len() + number.len() + SUFFIX.len();
+        buf[..PREFIX.len()].copy_from_slice(PREFIX);
+        buf[PREFIX.len()..PREFIX.len() + number.len()].copy_from_slice(number);
+        buf[PREFIX.len() + number.len()..len].copy_from_slice(SUFFIX);
         len
     }
 
@@ -165,7 +166,7 @@ pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
         &AtCallingLineIdentificationPresentationWrite {
             n: ClipMode::EnableClipNotification,
         },
-        "AtCallingLineIdentificationPresentationWrite".to_string(),
+        "AtCallingLineIdentificationPresentationWrite",
     )
     .await
     .ok();
@@ -175,7 +176,7 @@ pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
         &AtSwapAudioChannelsWrite {
             n: AudioChannels::Main,
         },
-        "AtSwapAudioChannelsWrite".to_string(),
+        "AtSwapAudioChannelsWrite",
     )
     .await
     .ok();
@@ -186,7 +187,7 @@ pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
             channel: MicAudioChannels::Main,
             gain_level: 12,
         },
-        "AtChangeMicrophoneGainLevelWrite".to_string(),
+        "AtChangeMicrophoneGainLevelWrite",
     )
     .await
     .ok();
@@ -196,7 +197,7 @@ pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
         &AtCloseOrOpenMicrophoneWrite {
             mode: MicrophoneMode::ReOpen,
         },
-        "AtCloseOrOpenMicrophoneWrite".to_string(),
+        "AtCloseOrOpenMicrophoneWrite",
     )
     .await
     .ok();
@@ -206,7 +207,7 @@ pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
         &AtCloseOrOpenMicBiasWrite {
             mode: MicrophoneBias::On,
         },
-        "AtCloseOrOpenMicBiasWrite".to_string(),
+        "AtCloseOrOpenMicBiasWrite",
     )
     .await
     .ok();
@@ -223,7 +224,7 @@ pub async fn call_number<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
         &AtDialNumber {
             number: number.clone(),
         },
-        "AtDialNumber".to_string(),
+        "AtDialNumber",
     )
     .await
     .ok();
@@ -233,7 +234,7 @@ pub async fn call_number<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
         pico.sleep(duration_millis).await;
     }
 
-    send_command_logged(client, &AtHangup, "AtHangup".to_string())
+    send_command_logged(client, &AtHangup, "AtHangup")
         .await
         .ok();
 }
@@ -242,26 +243,18 @@ pub async fn answer_incoming_call<T: atat::asynch::AtatClient, U: crate::at::Pic
     client: &mut T,
     _pico: &mut U,
 ) {
-    send_command_logged(
-        client,
-        &AtAnswerIncomingCall,
-        "AtAnswerIncomingCall".to_string(),
-    )
-    .await
-    .ok();
+    send_command_logged(client, &AtAnswerIncomingCall, "AtAnswerIncomingCall")
+        .await
+        .ok();
 }
 
 pub async fn hangup_incoming_call<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
     client: &mut T,
     _pico: &mut U,
 ) {
-    send_command_logged(
-        client,
-        &AtHangupIncomingCall,
-        "AtHangupIncomingCall".to_string(),
-    )
-    .await
-    .ok();
+    send_command_logged(client, &AtHangupIncomingCall, "AtHangupIncomingCall")
+        .await
+        .ok();
 }
 
 #[cfg(test)]

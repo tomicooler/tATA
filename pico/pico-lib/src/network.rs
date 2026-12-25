@@ -1,7 +1,6 @@
 use defmt::Format;
 use defmt::info;
 
-use alloc::string::ToString;
 use atat::atat_derive::AtatCmd;
 use atat::atat_derive::AtatEnum;
 use atat::atat_derive::AtatResp;
@@ -149,20 +148,16 @@ pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(client: &mu
     let mut registered = false;
     while !registered {
         loop {
-            send_command_logged(
-                client,
-                &AtSetCommandEchoOff,
-                "AtSetCommandEchoOff".to_string(),
-            )
-            .await
-            .ok();
+            send_command_logged(client, &AtSetCommandEchoOff, "AtSetCommandEchoOff")
+                .await
+                .ok();
 
-            match send_command_logged(client, &AtInit, "AtInit".to_string()).await {
+            match send_command_logged(client, &AtInit, "AtInit").await {
                 Ok(_) => {
                     match send_command_logged(
                         client,
                         &AtSetPhoneFunctionalityRead,
-                        "AtSetPhoneFunctionalityRead".to_string(),
+                        "AtSetPhoneFunctionalityRead",
                     )
                     .await
                     {
@@ -188,7 +183,7 @@ pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(client: &mu
         match send_command_logged(
             client,
             &AtConfigureSlowClockRead,
-            "AtConfigureSlowClockRead".to_string(),
+            "AtConfigureSlowClockRead",
         )
         .await
         {
@@ -202,7 +197,7 @@ pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(client: &mu
             match send_command_logged(
                 client,
                 &AtNetworkRegistrationRead,
-                "AtNetworkRegistrationRead".to_string(),
+                "AtNetworkRegistrationRead",
             )
             .await
             {
@@ -225,7 +220,7 @@ pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(client: &mu
         }
     }
 
-    match send_command_logged(client, &AtEnterPinRead, "AtEnterPinRead".to_string()).await {
+    match send_command_logged(client, &AtEnterPinRead, "AtEnterPinRead").await {
         Ok(v) => {
             info!("  {:?}", v);
             if v.code != "READY" {
@@ -240,7 +235,7 @@ pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(client: &mu
     match send_command_logged(
         client,
         &AtSignalQualityReportExecute,
-        "AtSignalQualityReportExecute".to_string(),
+        "AtSignalQualityReportExecute",
     )
     .await
     {
@@ -248,13 +243,7 @@ pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(client: &mu
         Err(_) => (),
     }
 
-    match send_command_logged(
-        client,
-        &AtOperatorSelectionRead,
-        "AtOperatorSelectionRead".to_string(),
-    )
-    .await
-    {
+    match send_command_logged(client, &AtOperatorSelectionRead, "AtOperatorSelectionRead").await {
         Ok(v) => info!("  {:?}", v),
         Err(_) => (),
     }
