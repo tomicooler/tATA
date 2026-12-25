@@ -8,7 +8,8 @@ pub trait PicoHW {
     fn sleep(&mut self, millis: u64) -> impl core::future::Future<Output = ()> + Send;
     fn set_led_high(&mut self);
     fn set_led_low(&mut self);
-    fn restart_module(&mut self) -> impl core::future::Future<Output = ()> + Send;
+    fn power_on(&mut self) -> impl core::future::Future<Output = ()> + Send;
+    fn power_off(&mut self) -> impl core::future::Future<Output = ()> + Send;
     fn rtc_now_millis(&mut self) -> i64;
     fn set_rtc_time(&mut self, millis: i64);
 }
@@ -106,7 +107,8 @@ pub mod tests {
         pub sleep_calls: AVec<u64>,
         pub set_led_high_calls: u32,
         pub set_led_low_calls: u32,
-        pub restart_module_calls: u32,
+        pub power_on_calls: u32,
+        pub power_off_calls: u32,
         pub uptime_millis: i64,
     }
 
@@ -123,8 +125,12 @@ pub mod tests {
             self.set_led_low_calls += 1;
         }
 
-        async fn restart_module(&mut self) {
-            self.restart_module_calls += 1;
+        async fn power_on(&mut self) {
+            self.power_on_calls += 1;
+        }
+
+        async fn power_off(&mut self) {
+            self.power_off_calls += 1;
         }
 
         fn rtc_now_millis(&mut self) -> i64 {

@@ -269,63 +269,35 @@ impl at::PicoHW for Pico<'_> {
         self.led.set_low();
     }
 
-    async fn restart_module(&mut self) {
-        // 5.3.2.3. Restart GSM by PWRKEY
-        //   1. power off the GSM (between 1.5s and 2s)
-        //   2. wait 800ms
-        //   3. power on the GSM (> 800ms)
-
-        info!("Sim868 restart procedure power");
-        info!(
-            "  power: is_high? {} is low? {}",
-            self.power.is_set_high(),
-            self.power.is_set_low()
-        );
-
-        /*
-        This power off procedure is not working as expected. TODO: investigate more.
-
+    async fn power_on(&mut self) {
+        // SIM868_Series_Hardware_Design_V1.07.pdf §5.3.1 (Figure 15, p. 26)
+        //   - Pull PWRKEY low for t > 1s (PIN_14 high drives the NPN inverter)
+        //   - Keep below 1.5s so an already-on module is not triggered to power off
+        //   - Serial port becomes active at t > 3.2s after PWRKEY falls
+        info!("Sim868 power on");
         self.led.set_high();
-        info!("Sim868 power off");
         self.power.set_high();
-        info!("  power: is_high? {} is low? {}", self.power.is_set_high(), self.power.is_set_low());
-        // Customer can power off GSM by pulling down the PWRKEY pin for at least 1.5 second and release.
+        Timer::after_millis(1200).await;
+        self.power.set_low();
+        self.led.set_low();
+
+        Timer::after_millis(3500).await;
+        info!("Sim868 power on sequence complete");
+    }
+
+    async fn power_off(&mut self) {
+        // SIM868_Series_Hardware_Design_V1.07.pdf §5.3.2.1 & §5.3.2.3 (Figures 16-17, pp. 27-28)
+        //   - Pull PWRKEY low for 1.5s < T1 < 33s (> 33s forces a restart)
+        //   - STATUS goes low at T2 >= 2s from falling edge, then wait T3 > 800ms before power on
+        info!("Sim868 power off");
+        self.led.set_high();
+        self.power.set_high();
         Timer::after_millis(1600).await;
         self.power.set_low();
         self.led.set_low();
-        info!("  power: is_high? {} is low? {}", self.power.is_set_high(), self.power.is_set_low());
-        */
 
-        Timer::after_secs(1).await;
-        self.led.set_high();
-        info!("Sim868 power on");
-        self.power.set_high();
-        info!(
-            "  power: is_high? {} is low? {}",
-            self.power.is_set_high(),
-            self.power.is_set_low()
-        );
-        // Customer can power on GSM by pulling down the PWRKEY pin for at least 1 second and then release.
-        Timer::after_millis(900).await;
-        self.power.set_low();
-        self.led.set_low();
-        info!(
-            "  power: is_high? {} is low? {}",
-            self.power.is_set_high(),
-            self.power.is_set_low()
-        );
-
-        Timer::after_secs(2).await;
-        info!("Sim868 should be Ready");
-
-        // Power off GSM by AT command “AT+CPOWD=1”.
-
-        // The GSM will restart after pulling the PWRKEY over 33 seconds.
-
-        // Customer can use AT command “AT+IPR=x” to set a fixed baud rate and save the configuration to
-        // non-volatile flash memory. After the configuration is saved as fixed baud rate, the Code “RDY” should be
-        // received from the serial port every time when SIM868 is powered on. For details, please refer to the chapter
-        // “AT+IPR” in document [1]
+        Timer::after_millis(3000).await;
+        info!("Sim868 power off sequence complete");
     }
 
     fn rtc_now_millis(&mut self) -> i64 {

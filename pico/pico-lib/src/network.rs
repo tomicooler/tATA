@@ -20,10 +20,15 @@ pub struct AtInit;
 #[at_cmd("ATE0", NoResponse, cmd_prefix = "")]
 pub struct AtSetCommandEchoOff;
 
-// 3.2.32 AT+CGREG Network Registration
+// 7.2.2 AT+CGREG GPRS Network Registration
 #[derive(Clone, Debug, Format, AtatCmd)]
 #[at_cmd("+CGREG?", NetworkRegistrationReadResponse)]
 pub struct AtNetworkRegistrationRead;
+
+// 3.2.32 AT+CREG Network Registration (CS voice/SMS)
+#[derive(Clone, Debug, Format, AtatCmd)]
+#[at_cmd("+CREG?", NetworkRegistrationReadResponse)]
+pub struct AtCsNetworkRegistrationRead;
 
 #[derive(Debug, Format, Clone, PartialEq, AtatEnum)]
 pub enum NetworkRegistrationStatus {
@@ -103,6 +108,42 @@ pub enum OperatorMode {
 #[at_cmd("+CFUN?", PhoneFunctionalityReadResponse, timeout_ms = 10000)]
 pub struct AtSetPhoneFunctionalityRead;
 
+// 3.2.42 AT+CFUN=<fun>[,<rst>] Set Phone Functionality
+#[derive(Clone, Debug, Format, AtatCmd)]
+#[at_cmd("+CFUN", NoResponse, timeout_ms = 10000)]
+pub struct AtSetPhoneFunctionalityWrite {
+    pub fun: Functionality,
+    pub rst: Option<PhoneReset>,
+}
+
+#[derive(Debug, Format, Clone, PartialEq, AtatEnum, Default)]
+pub enum PhoneReset {
+    #[default]
+    DoNotReset = 0,
+    Reset = 1,
+}
+
+// 6.2.2 AT+CPOWD=<n> Power off
+#[derive(Clone, Debug, Format, AtatCmd)]
+#[at_cmd("+CPOWD", NoResponse, timeout_ms = 10000)]
+pub struct AtPowerOffWrite {
+    pub n: PowerOffMode,
+}
+
+#[derive(Debug, Format, Clone, PartialEq, AtatEnum, Default)]
+pub enum PowerOffMode {
+    Urgent = 0,
+    #[default]
+    Normal = 1,
+}
+
+// 2.2.41 AT+IPR=<rate> Set TE-TA Fixed Local Rate
+#[derive(Clone, Debug, Format, AtatCmd)]
+#[at_cmd("+IPR", NoResponse)]
+pub struct AtSetFixedBaudRateWrite {
+    pub rate: u32,
+}
+
 // +CFUN: <fun>
 #[derive(Debug, Format, Clone, AtatResp, PartialEq)]
 pub struct PhoneFunctionalityReadResponse {
@@ -144,108 +185,201 @@ pub enum SlowClockMode {
 #[cfg(test)]
 extern crate std;
 
-pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(client: &mut T, pico: &mut U) {
-    let mut registered = false;
-    while !registered {
-        loop {
-            send_command_logged(client, &AtSetCommandEchoOff, "AtSetCommandEchoOff")
-                .await
-                .ok();
+const FIXED_BAUD_RATE: u32 = 115_200;
+const AT_SYNC_ATTEMPTS: u8 = 5;
+const SIM_READY_ATTEMPTS: u8 = 10;
+const NETWORK_REG_ATTEMPTS: u8 = 30;
 
-            match send_command_logged(client, &AtInit, "AtInit").await {
-                Ok(_) => {
-                    match send_command_logged(
-                        client,
-                        &AtSetPhoneFunctionalityRead,
-                        "AtSetPhoneFunctionalityRead",
-                    )
-                    .await
-                    {
-                        Ok(v) => {
-                            info!("  {:?}", v);
-                            if v.fun == Functionality::Full {
-                                break;
-                            } else {
-                                pico.restart_module().await;
-                            }
-                        }
-                        Err(_) => {
-                            pico.restart_module().await;
-                        }
-                    }
-                }
-                Err(_) => {
-                    pico.restart_module().await;
-                }
+async fn sync_at<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
+    client: &mut T,
+    pico: &mut U,
+) -> bool {
+    for _ in 0..AT_SYNC_ATTEMPTS {
+        if send_command_logged(client, &AtInit, "AtInit").await.is_ok() {
+            return true;
+        }
+        pico.sleep(500).await;
+    }
+    false
+}
+
+async fn soft_reset_module<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
+    client: &mut T,
+    pico: &mut U,
+) {
+    if send_command_logged(
+        client,
+        &AtSetPhoneFunctionalityWrite {
+            fun: Functionality::Full,
+            rst: Some(PhoneReset::Reset),
+        },
+        "AtSetPhoneFunctionalityWrite RESET",
+    )
+    .await
+    .is_ok()
+    {
+        pico.sleep(3500).await;
+        return;
+    }
+
+    if send_command_logged(
+        client,
+        &AtPowerOffWrite {
+            n: PowerOffMode::Normal,
+        },
+        "AtPowerOffWrite",
+    )
+    .await
+    .is_ok()
+    {
+        pico.sleep(3000).await;
+    } else {
+        pico.power_off().await;
+    }
+    pico.power_on().await;
+}
+
+pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(client: &mut T, pico: &mut U) {
+    loop {
+        // 1. Probe AT first (handles autobauding and avoids toggling an already-on module).
+        if !sync_at(client, pico).await {
+            info!("SIM868 not responding, powering on");
+            pico.power_on().await;
+            if !sync_at(client, pico).await {
+                info!("SIM868 still not responding, attempting power cycle");
+                pico.power_off().await;
+                pico.power_on().await;
+                continue;
             }
         }
 
+        // 2. Disable echo, lock fixed baud rate (enables RDY on future boots), ensure full RF.
+        send_command_logged(client, &AtSetCommandEchoOff, "AtSetCommandEchoOff")
+            .await
+            .ok();
+        send_command_logged(
+            client,
+            &AtSetFixedBaudRateWrite {
+                rate: FIXED_BAUD_RATE,
+            },
+            "AtSetFixedBaudRateWrite",
+        )
+        .await
+        .ok();
+
         match send_command_logged(
+            client,
+            &AtSetPhoneFunctionalityRead,
+            "AtSetPhoneFunctionalityRead",
+        )
+        .await
+        {
+            Ok(v) => {
+                info!("  {:?}", v);
+                if v.fun != Functionality::Full
+                    && send_command_logged(
+                        client,
+                        &AtSetPhoneFunctionalityWrite {
+                            fun: Functionality::Full,
+                            rst: None,
+                        },
+                        "AtSetPhoneFunctionalityWrite FULL",
+                    )
+                    .await
+                    .is_err()
+                {
+                    soft_reset_module(client, pico).await;
+                    continue;
+                }
+            }
+            Err(_) => {
+                soft_reset_module(client, pico).await;
+                continue;
+            }
+        }
+
+        if let Ok(v) = send_command_logged(
             client,
             &AtConfigureSlowClockRead,
             "AtConfigureSlowClockRead",
         )
         .await
         {
-            Ok(v) => {
-                info!("  {:?}", v);
-            }
-            Err(_) => (),
+            info!("  {:?}", v);
         }
 
-        for _ in 0..30 {
-            match send_command_logged(
+        // 3. Wait for SIM readiness before polling network registration.
+        let mut sim_ready = false;
+        for _ in 0..SIM_READY_ATTEMPTS {
+            match send_command_logged(client, &AtEnterPinRead, "AtEnterPinRead").await {
+                Ok(v) => {
+                    info!("  {:?}", v);
+                    if v.code == "READY" {
+                        sim_ready = true;
+                        break;
+                    }
+                    if v.code == "SIM PIN" || v.code == "SIM PUK" {
+                        pico.set_led_high();
+                        info!("  !!!DISABLE PIN ON SIM CARD!!!");
+                        pico.sleep(60 * 1000).await;
+                    } else {
+                        pico.sleep(1000).await;
+                    }
+                }
+                Err(_) => {
+                    pico.sleep(1000).await;
+                }
+            }
+        }
+        if !sim_ready {
+            info!("SIM not ready, resetting module!");
+            soft_reset_module(client, pico).await;
+            continue;
+        }
+
+        // 4. Wait for circuit-switched (voice/SMS) network registration.
+        let mut registered = false;
+        for _ in 0..NETWORK_REG_ATTEMPTS {
+            if let Ok(v) = send_command_logged(
                 client,
-                &AtNetworkRegistrationRead,
-                "AtNetworkRegistrationRead",
+                &AtCsNetworkRegistrationRead,
+                "AtCsNetworkRegistrationRead",
             )
             .await
             {
-                Ok(v) => {
-                    info!("  {:?}", v);
-                    if v.stat == NetworkRegistrationStatus::Registered
-                        || v.stat == NetworkRegistrationStatus::RegisteredRoaming
-                    {
-                        registered = true;
-                        break;
-                    }
+                info!("  {:?}", v);
+                if v.stat == NetworkRegistrationStatus::Registered
+                    || v.stat == NetworkRegistrationStatus::RegisteredRoaming
+                {
+                    registered = true;
+                    break;
                 }
-                Err(_) => (),
             }
             pico.sleep(2000).await;
         }
         if !registered {
-            info!("Could not register, restarting module!");
-            pico.restart_module().await;
+            info!("Could not register, resetting module!");
+            soft_reset_module(client, pico).await;
+            continue;
         }
-    }
 
-    match send_command_logged(client, &AtEnterPinRead, "AtEnterPinRead").await {
-        Ok(v) => {
+        if let Ok(v) = send_command_logged(
+            client,
+            &AtSignalQualityReportExecute,
+            "AtSignalQualityReportExecute",
+        )
+        .await
+        {
             info!("  {:?}", v);
-            if v.code != "READY" {
-                pico.set_led_high();
-                info!("  !!!DISABLE PIN ON SIM CARD!!!");
-                pico.sleep(60 * 1000).await;
-            }
         }
-        Err(_) => (),
-    }
 
-    match send_command_logged(
-        client,
-        &AtSignalQualityReportExecute,
-        "AtSignalQualityReportExecute",
-    )
-    .await
-    {
-        Ok(v) => info!("  {:?}", v),
-        Err(_) => (),
-    }
+        if let Ok(v) =
+            send_command_logged(client, &AtOperatorSelectionRead, "AtOperatorSelectionRead").await
+        {
+            info!("  {:?}", v);
+        }
 
-    match send_command_logged(client, &AtOperatorSelectionRead, "AtOperatorSelectionRead").await {
-        Ok(v) => info!("  {:?}", v),
-        Err(_) => (),
+        return;
     }
 }
 
@@ -269,6 +403,10 @@ mod tests {
             AtNetworkRegistrationRead,
             "AT+CGREG?\r",
         ),
+        test_cs_network_registration: (
+            AtCsNetworkRegistrationRead,
+            "AT+CREG?\r",
+        ),
         test_enter_pin: (
             AtEnterPinRead,
             "AT+CPIN?\r",
@@ -284,6 +422,30 @@ mod tests {
         test_set_phone_functionality_read: (
             AtSetPhoneFunctionalityRead,
             "AT+CFUN?\r",
+        ),
+        test_set_phone_functionality_write_full: (
+            AtSetPhoneFunctionalityWrite {
+                fun: Functionality::Full,
+                rst: None,
+            },
+            "AT+CFUN=1\r",
+        ),
+        test_set_phone_functionality_write_reset: (
+            AtSetPhoneFunctionalityWrite {
+                fun: Functionality::Full,
+                rst: Some(PhoneReset::Reset),
+            },
+            "AT+CFUN=1,1\r",
+        ),
+        test_power_off_write: (
+            AtPowerOffWrite {
+                n: PowerOffMode::Normal,
+            },
+            "AT+CPOWD=1\r",
+        ),
+        test_set_fixed_baud_rate_write: (
+            AtSetFixedBaudRateWrite { rate: 115_200 },
+            "AT+IPR=115200\r",
         ),
         test_configure_slow_clock_read: (
             AtConfigureSlowClockRead,
@@ -433,41 +595,84 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_init_network() {
+    async fn test_init_network_powers_on_when_unresponsive() {
         let mut client = crate::at::tests::ClientMock::default();
-        client.results.push_back(Ok("".as_bytes())); // ATE
-        client.results.push_back(Err(atat::InternalError::Error)); // AT
-        client.results.push_back(Ok("".as_bytes())); // ATE retried
-        client.results.push_back(Ok("".as_bytes())); // AT retried
-        client.results.push_back(Ok("1".as_bytes())); // AT+CFUN full
-        client.results.push_back(Ok("0".as_bytes())); // AT+CSCLK slow clock is disabled
-        client.results.push_back(Ok("0,2".as_bytes())); // AT+CGREG Searching
-        client.results.push_back(Ok("0,1".as_bytes())); // AT+CGREG Ready
-        client.results.push_back(Ok("READY".as_bytes())); // AT+CPIN
-        client.results.push_back(Ok("19,0".as_bytes())); // AT+CSQ
-        client
-            .results
-            .push_back(Ok("0,0,\"PANNON GSM\"".as_bytes())); // AT+COPS
+        // Initial 5 AT probes fail -> triggers power_on().
+        for _ in 0..AT_SYNC_ATTEMPTS {
+            client.results.push_back(Err(atat::InternalError::Error));
+        }
+        client.results.push_back(Ok(b"")); // AT succeeds after power_on
+        client.results.push_back(Ok(b"")); // ATE0
+        client.results.push_back(Ok(b"")); // AT+IPR=115200
+        client.results.push_back(Ok(b"0")); // AT+CFUN? minimum
+        client.results.push_back(Ok(b"")); // AT+CFUN=1
+        client.results.push_back(Ok(b"0")); // AT+CSCLK?
+        client.results.push_back(Ok(b"READY")); // AT+CPIN?
+        client.results.push_back(Ok(b"0,2")); // AT+CREG? Searching
+        client.results.push_back(Ok(b"0,1")); // AT+CREG? Registered
+        client.results.push_back(Ok(b"19,0")); // AT+CSQ
+        client.results.push_back(Ok(b"0,0,\"PANNON GSM\"")); // AT+COPS?
 
         let mut pico = crate::at::tests::PicoMock::default();
         init(&mut client, &mut pico).await;
-        assert_eq!(11, client.sent_commands.len());
-        assert_eq!("ATE0\r", client.sent_commands.get(0).unwrap());
-        assert_eq!("AT\r", client.sent_commands.get(1).unwrap());
-        assert_eq!("ATE0\r", client.sent_commands.get(2).unwrap());
-        assert_eq!("AT\r", client.sent_commands.get(3).unwrap());
-        assert_eq!("AT+CFUN?\r", client.sent_commands.get(4).unwrap());
-        assert_eq!("AT+CSCLK?\r", client.sent_commands.get(5).unwrap());
-        assert_eq!("AT+CGREG?\r", client.sent_commands.get(6).unwrap());
-        assert_eq!("AT+CGREG?\r", client.sent_commands.get(7).unwrap());
-        assert_eq!("AT+CPIN?\r", client.sent_commands.get(8).unwrap());
-        assert_eq!("AT+CSQ\r", client.sent_commands.get(9).unwrap());
-        assert_eq!("AT+COPS?\r", client.sent_commands.get(10).unwrap());
 
-        assert_eq!(1, pico.sleep_calls.len());
-        assert_eq!(2000u64, *pico.sleep_calls.get(0).unwrap());
+        assert_eq!(1, pico.power_on_calls);
+        assert_eq!(0, pico.power_off_calls);
         assert_eq!(0, pico.set_led_high_calls);
         assert_eq!(0, pico.set_led_low_calls);
-        assert_eq!(1, pico.restart_module_calls);
+        assert_eq!(
+            client
+                .sent_commands
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<std::vec::Vec<_>>(),
+            std::vec![
+                "AT\r",
+                "AT\r",
+                "AT\r",
+                "AT\r",
+                "AT\r",
+                "AT\r",
+                "ATE0\r",
+                "AT+IPR=115200\r",
+                "AT+CFUN?\r",
+                "AT+CFUN=1\r",
+                "AT+CSCLK?\r",
+                "AT+CPIN?\r",
+                "AT+CREG?\r",
+                "AT+CREG?\r",
+                "AT+CSQ\r",
+                "AT+COPS?\r",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_init_network_soft_resets_when_cfun_restore_fails() {
+        let mut client = crate::at::tests::ClientMock::default();
+        client.results.push_back(Ok(b"")); // AT
+        client.results.push_back(Ok(b"")); // ATE0
+        client.results.push_back(Ok(b"")); // AT+IPR=115200
+        client.results.push_back(Ok(b"0")); // AT+CFUN? minimum
+        client.results.push_back(Err(atat::InternalError::Error)); // AT+CFUN=1 fails
+        client.results.push_back(Ok(b"")); // AT+CFUN=1,1 succeeds
+
+        // Second pass succeeds cleanly without PWRKEY toggles.
+        client.results.push_back(Ok(b"")); // AT
+        client.results.push_back(Ok(b"")); // ATE0
+        client.results.push_back(Ok(b"")); // AT+IPR=115200
+        client.results.push_back(Ok(b"1")); // AT+CFUN? full
+        client.results.push_back(Ok(b"0")); // AT+CSCLK?
+        client.results.push_back(Ok(b"READY")); // AT+CPIN?
+        client.results.push_back(Ok(b"0,5")); // AT+CREG? RegisteredRoaming
+        client.results.push_back(Ok(b"25,0")); // AT+CSQ
+        client.results.push_back(Ok(b"0,0,\"PANNON GSM\"")); // AT+COPS?
+
+        let mut pico = crate::at::tests::PicoMock::default();
+        init(&mut client, &mut pico).await;
+
+        assert_eq!(0, pico.power_on_calls);
+        assert_eq!(0, pico.power_off_calls);
+        assert!(client.sent_commands.iter().any(|c| c == "AT+CFUN=1,1\r"));
     }
 }
