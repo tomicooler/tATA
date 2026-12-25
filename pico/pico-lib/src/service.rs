@@ -2,7 +2,6 @@ use core::cmp::{max, min};
 
 use alloc::format;
 use alloc::string::ToString;
-use alloc::vec::Vec;
 use atat::heapless::String;
 use defmt::info;
 use libm::pow;
@@ -14,7 +13,7 @@ use crate::poro::{
     Watcher, WatcherHuman, WatcherMachine,
 };
 use crate::sms::{SmsStat, read_sms, send_sms};
-use crate::utils::{astring_to_string, get_distance_in_meters, is_distance_big_enough};
+use crate::utils::{get_distance_in_meters, is_distance_big_enough, truncate_to_heapless};
 use crate::{battery, call, gps, network, sms};
 
 pub struct Configuration {
@@ -147,19 +146,18 @@ impl Service {
     ) {
         if let Some(sms) = read_sms(client, pico, index).await.ok() {
             if sms.stat == SmsStat::ReceivedUnread {
-                let v: Vec<&str> = sms.message.split('/').collect();
-                if v.len() != 3 {
+                let mut parts = sms.message.split('/');
+                let (Some(prefix), Some(command), Some(password), None) =
+                    (parts.next(), parts.next(), parts.next(), parts.next())
+                else {
                     return;
-                }
-                let prefix = v.get(0).unwrap();
-                let command = v.get(1).unwrap();
-                let password = v.get(2).unwrap();
-                if self.cfg.sms_password != *password {
+                };
+                if self.cfg.sms_password != password {
                     info!("invalid password");
                     return;
                 }
 
-                let w: Option<Watcher> = match *prefix {
+                let w: Option<Watcher> = match prefix {
                     "$tATA" => {
                         let p = WatcherHuman {};
                         let w = p.parse(command.to_string());
@@ -208,7 +206,11 @@ impl Service {
 
                 if let Some(w) = w {
                     let receiver = w.receiver.unwrap();
-                    let phone_number = astring_to_string::<30>(receiver.phone_number.as_str());
+                    let Ok(phone_number) = String::<30>::try_from(receiver.phone_number.as_str())
+                    else {
+                        info!("sender phone number too long");
+                        return;
+                    };
 
                     if let Some(s) = w.service {
                         self.cfg.service_enabled = s.value;
@@ -282,7 +284,7 @@ impl Service {
                         client,
                         pico,
                         &self.cfg.phone_number,
-                        &astring_to_string::<160>(&message),
+                        &truncate_to_heapless::<160>(&message),
                     )
                     .await;
                 }
@@ -488,11 +490,17 @@ impl Service {
         };
 
         if message.len() > 0 {
+            if message.len() > 160 {
+                info!(
+                    "Service: truncating SMS message from {} to 160 bytes",
+                    message.len()
+                );
+            }
             send_sms(
                 client,
                 pico,
                 &phone_number,
-                &astring_to_string::<160>(message.as_str()),
+                &truncate_to_heapless::<160>(message.as_str()),
             )
             .await
         }

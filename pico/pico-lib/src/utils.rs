@@ -52,8 +52,14 @@ pub fn bytes_to_string<const N: usize>(
     return atat::heapless::String::<N>::from_utf8(data).unwrap();
 }
 
-pub fn astring_to_string<'a, const N: usize>(string: &'a str) -> atat::heapless::String<N> {
-    return atat::heapless::String::<N>::try_from(string).unwrap();
+pub fn truncate_to_heapless<const N: usize>(s: &str) -> atat::heapless::String<N> {
+    let mut out = atat::heapless::String::<N>::new();
+    for ch in s.chars() {
+        if out.push(ch).is_err() {
+            break;
+        }
+    }
+    out
 }
 
 extern crate atat;
