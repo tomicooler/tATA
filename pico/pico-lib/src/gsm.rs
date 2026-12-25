@@ -143,7 +143,7 @@ pub struct BaseStationLocationResponseType4 {
     #[at_arg(position = 3)]
     pub accuracy: Option<f64>,
     #[at_arg(position = 4)]
-    pub date: Bytes<8>,           // DD/MM/YY
+    pub date: Bytes<8>,           // YY/MM/DD (per SIM800 GSM Location App Note §3.2)
     #[at_arg(position = 5)]
     pub time: Bytes<8>,           // HH:MM:SS
 }
@@ -178,6 +178,13 @@ pub async fn get_gsm_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
     apn: &str,
 ) -> Option<location::Location> {
     let mut loc: Option<location::Location> = None;
+    let Ok(apn_50) = String::<50>::try_from(apn) else {
+        return loc;
+    };
+    let Ok(apn_64) = String::<64>::try_from(apn) else {
+        return loc;
+    };
+
     if send_command_logged(
         client,
         &AtAttachGPRS {
@@ -208,7 +215,7 @@ pub async fn get_gsm_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
     if send_command_logged(
         client,
         &AtSetApnWrite {
-            apn: String::<50>::try_from(apn).unwrap(),
+            apn: apn_50,
             user_name: None,
             password: None,
         },
@@ -275,7 +282,7 @@ pub async fn get_gsm_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
             cmd_type: CmdType::SetBearerParameters,
             cid: 1,
             con_param_tag: Some(String::<50>::try_from("APN").unwrap()),
-            con_param_value: Some(String::<64>::try_from(apn).unwrap()),
+            con_param_value: Some(apn_64),
         },
         "AtSetBearerWrite APN",
     )
@@ -355,6 +362,9 @@ pub async fn get_gsm_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
                 if resp.location_code != LocationCode::Success {
                     continue;
                 }
+                let (Some(latitude), Some(longitude)) = (resp.latitude, resp.longitude) else {
+                    continue;
+                };
 
                 let date = bytes_to_string(&resp.date);
                 let time = bytes_to_string(&resp.time);
@@ -365,9 +375,10 @@ pub async fn get_gsm_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
                     && time_str.is_ascii()
                     && time_str.len() >= 8
                 {
-                    let day = &date_str[0..2];
+                    // SIM800/SIM868 AT+CLBS=4,1 returns YY/MM/DD (e.g. "14/11/03" = 2014-11-03).
+                    let yy = &date_str[0..2];
                     let month = &date_str[3..5];
-                    let yy = &date_str[6..8];
+                    let day = &date_str[6..8];
                     let hour = &time_str[0..2];
                     let minute = &time_str[3..5];
                     let second = &time_str[6..8];
@@ -391,8 +402,8 @@ pub async fn get_gsm_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
                 };
 
                 loc = Some(location::Location {
-                    latitude: resp.latitude.unwrap_or_default(),
-                    longitude: resp.longitude.unwrap_or_default(),
+                    latitude,
+                    longitude,
                     accuracy: resp.accuracy.unwrap_or_default(),
                     unix_timestamp_millis,
                 });
@@ -557,7 +568,7 @@ mod tests {
         client.results.push_back(Ok("".as_bytes())); // Get Lat Long
         client.results.push_back(Ok("".as_bytes())); // Get Lat Long
         client.results.push_back(Ok(
-            "+CLBS: 0,18.6304591,46.7624859,550,12/12/22,12:02:21".as_bytes()
+            "+CLBS: 0,18.6304591,46.7624859,550,22/12/13,12:02:21".as_bytes()
         )); // location
         client.results.push_back(Ok("".as_bytes())); // Deactivate Bearer
         client.results.push_back(Ok("".as_bytes())); // GPRS off
@@ -592,7 +603,7 @@ mod tests {
                 latitude: 46.7624859,
                 longitude: 18.6304591,
                 accuracy: 550.0,
-                unix_timestamp_millis: 1670846541000,
+                unix_timestamp_millis: 1_670_932_941_000,
             },
             loc1.unwrap()
         );

@@ -123,6 +123,7 @@ async fn main(spawner: Spawner) {
         cfg: Configuration {
             phone_number: String::try_from("+36301234567").unwrap(),
             sms_password: String::try_from("12345").unwrap(),
+            apn: String::try_from("online").unwrap(),
             service_enabled: true,
             locator_poll_count: 10,
             check_period_seconds: 15 * 60,

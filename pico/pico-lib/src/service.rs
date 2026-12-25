@@ -14,7 +14,7 @@ use crate::poro::{
 };
 use crate::sms::{SmsStat, read_sms, send_sms};
 use crate::utils::{get_distance_in_meters, is_distance_big_enough, truncate_to_heapless};
-use crate::{battery, call, gps, network, sms};
+use crate::{battery, call, gps, location, network, sms};
 
 pub struct Configuration {
     // The phone number is used for alerting
@@ -26,6 +26,8 @@ pub struct Configuration {
     pub phone_number: String<30>,
     // Password for the SMS commands
     pub sms_password: String<30>,
+    // Cellular APN for GSM location fallback (leave empty to disable GSM fallback)
+    pub apn: String<50>,
 
     // The device wakes up every check_period_seconds and
     // refreshes the device's location, battery, parking state, etc
@@ -75,6 +77,7 @@ impl Service {
         info!("######### CONFIGURATION #########");
         info!("  phone_number: {}", &self.cfg.phone_number);
         info!("  sms_password: {}", &self.cfg.sms_password);
+        info!("  apn: {}", &self.cfg.apn);
         info!("");
         info!("  service_enabled: {}", self.cfg.service_enabled);
         info!("  locator_poll_count: {}", &self.cfg.locator_poll_count);
@@ -284,20 +287,30 @@ impl Service {
     ) {
         info!("Service: trying to update location");
 
-        // todo fallback to gsm position
-        let new_location = gps::get_gps_location(client, pico, self.cfg.locator_poll_count).await;
-        if new_location.is_none() {
+        let new_location = if self.cfg.apn.is_empty() {
+            gps::get_gps_location(client, pico, self.cfg.locator_poll_count).await
+        } else {
+            location::get_location(
+                client,
+                pico,
+                self.cfg.locator_poll_count,
+                self.cfg.apn.as_str(),
+            )
+            .await
+        };
+        let Some(mut new_location) = new_location else {
             return;
-        }
-        let mut new_location = new_location.unwrap();
+        };
 
-        info!("GPS location received {}", new_location);
+        info!("Location received {}", new_location);
 
-        if (new_location.unix_timestamp_millis - pico.rtc_now_millis()).abs() > 60_000 {
+        if new_location.unix_timestamp_millis > 0
+            && (new_location.unix_timestamp_millis - pico.rtc_now_millis()).abs() > 60_000
+        {
             pico.set_rtc_time(new_location.unix_timestamp_millis);
         }
 
-        let mut accuracy = new_location.accuracy;
+        let mut accuracy = f64::max(new_location.accuracy, 0.0);
         // TODO: do we need this? (my old android code with 68th percentile)
         // We define accuracy as the radius of 68% confidence.
         accuracy = accuracy / 0.68;
@@ -307,14 +320,19 @@ impl Service {
         accuracy = pow(accuracy, 1.15);
         new_location.accuracy = accuracy;
 
-        info!("GPS location after accuracy adjusted {}", new_location);
+        info!("Location after accuracy adjusted {}", new_location);
 
-        if let Some(p) = self.status.park_location {
+        let last_location = self.status.location;
+        let park_location = self.status.park_location;
+        self.save_location(new_location);
+
+        if let Some(p) = park_location {
             if is_distance_big_enough(&new_location, &p) {
                 // Car Theft detected
                 self.send_debug_message(client, pico, Some(crate::poro::Status::CarTheftDetected))
                     .await;
                 self.clear_park_location();
+                self.status.last_big_location_change = new_location.unix_timestamp_millis;
                 self.call_paired_phone(client, pico).await;
             } else {
                 // Update park location (accuracy might have improved)
@@ -359,8 +377,8 @@ impl Service {
                 }
             }
         } else if self.cfg.detect_parking {
-            if let Some(last_location) = &self.status.location {
-                if is_distance_big_enough(&new_location, last_location) {
+            if let Some(last_location) = last_location {
+                if is_distance_big_enough(&new_location, &last_location) {
                     self.status.last_big_location_change = new_location.unix_timestamp_millis;
                 } else if new_location.unix_timestamp_millis - self.status.last_big_location_change
                     > TWENTY_FIVE_MINUTES_IN_MILLIS as i64
@@ -378,8 +396,6 @@ impl Service {
                 self.status.last_big_location_change = new_location.unix_timestamp_millis;
             }
         }
-
-        self.save_location(new_location);
     }
 
     async fn call_paired_phone<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
@@ -518,6 +534,7 @@ mod tests {
             cfg: Configuration {
                 phone_number: String::try_from("+36301234567").unwrap(),
                 sms_password: String::try_from("12345").unwrap(),
+                apn: String::new(),
                 service_enabled: true,
                 locator_poll_count: 1,
                 check_period_seconds: 15 * 60,
@@ -720,6 +737,7 @@ mod tests {
         service.refresh(&mut client, &mut pico).await;
 
         assert!(service.status.park_location.is_none());
+        assert_eq!(service.status.last_big_location_change, 1_767_271_200_000);
         assert!(
             client
                 .sent_commands
@@ -733,5 +751,44 @@ mod tests {
                 .any(|c| c.starts_with("ATD+36301234567"))
         );
         assert!(client.sent_commands.iter().any(|c| c == "AT+CHUP;\r"));
+    }
+
+    #[tokio::test]
+    async fn test_refresh_falls_back_to_gsm_when_apn_configured() {
+        let mut service = test_service();
+        service.cfg.apn = String::try_from("online").unwrap();
+        let mut pico = PicoMock {
+            uptime_millis: 1_670_932_941_000,
+            ..Default::default()
+        };
+        let mut client = ClientMock::default();
+        // GPS returns no fix
+        client.results.push_back(Ok(b"")); // AT+CGNSPWR=1
+        client
+            .results
+            .push_back(Ok(b"+CGNSINF: 1,0,,,,,,,,,,,,,,,,,,,"));
+        client.results.push_back(Ok(b"")); // AT+CGNSPWR=0
+        // GSM fallback returns a valid cell fix
+        client.results.push_back(Ok(b"")); // AT+CGATT=1
+        client.results.push_back(Ok(b"")); // AT+CSTT
+        client.results.push_back(Ok(b"")); // AT+CIICR
+        client.results.push_back(Ok(b"100.95.173.97")); // AT+CIFSR
+        client.results.push_back(Ok(b"")); // AT+SAPBR Contype
+        client.results.push_back(Ok(b"")); // AT+SAPBR APN
+        client.results.push_back(Ok(b"")); // AT+SAPBR open
+        client.results.push_back(Ok(b"")); // AT+CLBSCFG
+        client
+            .results
+            .push_back(Ok(b"+CLBS: 0,18.6304591,46.7624859,550,22/12/13,12:02:21"));
+        client.results.push_back(Ok(b"")); // AT+SAPBR close
+        client.results.push_back(Ok(b"")); // AT+CGATT=0
+
+        service.refresh(&mut client, &mut pico).await;
+
+        let loc = service.status.location.unwrap();
+        assert_eq!(loc.latitude, 46.7624859);
+        assert_eq!(loc.longitude, 18.6304591);
+        assert!(loc.accuracy > 2000.0);
+        assert_eq!(loc.unix_timestamp_millis, 1_670_932_941_000);
     }
 }

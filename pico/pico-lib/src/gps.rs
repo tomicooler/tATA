@@ -312,7 +312,8 @@ pub async fn get_gps_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
         .await
         {
             Ok(resp) => {
-                if resp.utc_date_time.is_none()
+                if resp.fix_status != Some(FixStatus::FixedPosition)
+                    || resp.utc_date_time.is_none()
                     || resp.latitude.is_none()
                     || resp.longitude.is_none()
                 {
