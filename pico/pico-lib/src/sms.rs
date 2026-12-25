@@ -12,6 +12,53 @@ use crate::hexstr::UCS2HexString;
 use crate::hexstr::encode_utf16_hex_string;
 use crate::utils::send_command_logged;
 
+// 4.2.1 AT+CMGD Delete SMS Message
+// AT+CMGD=<index>[,<delflag>]
+#[derive(Clone, Debug, Format, AtatCmd)]
+#[at_cmd("+CMGD", NoResponse, timeout_ms = 5000)]
+pub struct AtDeleteSmsWrite {
+    pub index: u32,
+    pub delflag: Option<DeleteSmsFlag>,
+}
+
+#[derive(Debug, Default, Format, Clone, PartialEq, AtatEnum)]
+pub enum DeleteSmsFlag {
+    #[default]
+    SpecifiedIndex = 0,
+    AllRead = 1,
+    AllReadAndSent = 2,
+    AllReadSentAndUnsent = 3,
+    All = 4,
+}
+
+// 4.2.9 AT+CPMS? Preferred SMS Message Storage
+#[derive(Clone, Debug, Format, AtatCmd)]
+#[at_cmd("+CPMS?", PreferredSmsStorageResponse, timeout_ms = 5000)]
+pub struct AtPreferredSmsStorageRead;
+
+// +CPMS: <mem1>,<used1>,<total1>,<mem2>,<used2>,<total2>,<mem3>,<used3>,<total3>
+#[derive(Debug, Clone, AtatResp, PartialEq, Default)]
+pub struct PreferredSmsStorageResponse {
+    #[at_arg(position = 0)]
+    pub mem1: String<8>,
+    #[at_arg(position = 1)]
+    pub used1: u32,
+    #[at_arg(position = 2)]
+    pub total1: u32,
+    #[at_arg(position = 3)]
+    pub mem2: String<8>,
+    #[at_arg(position = 4)]
+    pub used2: u32,
+    #[at_arg(position = 5)]
+    pub total2: u32,
+    #[at_arg(position = 6)]
+    pub mem3: String<8>,
+    #[at_arg(position = 7)]
+    pub used3: u32,
+    #[at_arg(position = 8)]
+    pub total3: u32,
+}
+
 // 4.2.2 AT+CMGF Select SMS Message Format
 // AT+CMGF=[<mode>]
 #[derive(Clone, Debug, Format, AtatCmd)]
@@ -323,15 +370,21 @@ pub async fn receive_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
 
 pub async fn read_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
     client: &mut T,
+    pico: &mut U,
+    index: u32,
+) -> Result<Sms, &'static str> {
+    read_sms_with_mode(client, pico, index, None).await
+}
+
+pub async fn read_sms_with_mode<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
+    client: &mut T,
     _pico: &mut U,
     index: u32,
+    mode: Option<ReadSMSMode>,
 ) -> Result<Sms, &'static str> {
     match send_command_logged(
         client,
-        &AtReadSMSMessagesWrite {
-            index: index,
-            mode: None,
-        },
+        &AtReadSMSMessagesWrite { index, mode },
         "AtReadSMSMessagesWrite",
     )
     .await
@@ -418,6 +471,84 @@ pub async fn read_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
     }
 }
 
+pub async fn delete_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
+    client: &mut T,
+    _pico: &mut U,
+    index: u32,
+) -> Result<(), atat::Error> {
+    send_command_logged(
+        client,
+        &AtDeleteSmsWrite {
+            index,
+            delflag: Some(DeleteSmsFlag::SpecifiedIndex),
+        },
+        "AtDeleteSmsWrite",
+    )
+    .await
+    .map(|_| ())
+}
+
+const MAX_SMS_SCAN_SLOTS: u32 = 200;
+
+/// Deletes the oldest SMS messages until at most `keep_n` remain in `<mem1>`.
+/// Returns the number of deleted messages.
+pub async fn prune_old_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
+    client: &mut T,
+    pico: &mut U,
+    keep_n: u32,
+) -> u32 {
+    let Ok(storage) = send_command_logged(
+        client,
+        &AtPreferredSmsStorageRead,
+        "AtPreferredSmsStorageRead",
+    )
+    .await
+    else {
+        return 0;
+    };
+
+    if storage.used1 <= keep_n {
+        return 0;
+    }
+
+    let scan_limit = storage.total1.min(MAX_SMS_SCAN_SLOTS);
+    let mut entries: alloc::vec::Vec<(u32, i64)> = alloc::vec::Vec::new();
+
+    for index in 1..=scan_limit {
+        if entries.len() as u32 >= storage.used1 {
+            break;
+        }
+        if let Ok(sms) = read_sms_with_mode(
+            client,
+            pico,
+            index,
+            Some(ReadSMSMode::NotChangeStatusOfSMSRecord),
+        )
+        .await
+        {
+            entries.push((index, sms.unix_timestamp_millis));
+        }
+    }
+
+    if entries.len() <= keep_n as usize {
+        return 0;
+    }
+
+    // Oldest first; tie-break by lower slot index.
+    entries.sort_unstable_by_key(|&(index, ts)| (ts, index));
+    let to_delete = entries.len() - keep_n as usize;
+    let mut deleted = 0u32;
+
+    for (index, _) in entries.into_iter().take(to_delete) {
+        if delete_sms(client, pico, index).await.is_ok() {
+            deleted += 1;
+        }
+    }
+
+    info!("Pruned {} old SMS message(s)", deleted);
+    deleted
+}
+
 #[cfg(test)]
 mod tests {
     use crate::cmd_serialization_tests;
@@ -460,6 +591,17 @@ mod tests {
                 mode: None,
             },
             "AT+CMGR=42\r",
+        ),
+        test_at_delete_sms_write: (
+            AtDeleteSmsWrite {
+                index: 3,
+                delflag: Some(DeleteSmsFlag::SpecifiedIndex),
+            },
+            "AT+CMGD=3,0\r",
+        ),
+        test_at_preferred_sms_storage_read: (
+            AtPreferredSmsStorageRead,
+            "AT+CPMS?\r",
         ),
     }
 
@@ -670,5 +812,88 @@ mod tests {
 
         assert_eq!(5, client.sent_commands.len());
         assert_eq!("AT+CMGR=9\r", client.sent_commands.get(4).unwrap());
+    }
+
+    #[test]
+    fn test_preferred_sms_storage_response() {
+        let cmd = AtPreferredSmsStorageRead;
+        assert_eq!(
+            PreferredSmsStorageResponse {
+                mem1: String::try_from("SM").unwrap(),
+                used1: 5,
+                total1: 20,
+                mem2: String::try_from("SM").unwrap(),
+                used2: 5,
+                total2: 20,
+                mem3: String::try_from("SM").unwrap(),
+                used3: 5,
+                total3: 20,
+            },
+            cmd.parse(Ok(b"+CPMS: \"SM\",5,20,\"SM\",5,20,\"SM\",5,20\r\n"))
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prune_old_sms_noop_when_under_limit() {
+        let mut client = crate::at::tests::ClientMock::default();
+        client
+            .results
+            .push_back(Ok(b"+CPMS: \"SM\",2,20,\"SM\",2,20,\"SM\",2,20\r\n"));
+        let mut pico = crate::at::tests::PicoMock::default();
+
+        assert_eq!(0, prune_old_sms(&mut client, &mut pico, 5).await);
+        assert_eq!(1, client.sent_commands.len());
+        assert_eq!("AT+CPMS?\r", client.sent_commands[0]);
+    }
+
+    #[tokio::test]
+    async fn test_prune_old_sms_deletes_oldest_first() {
+        let mut client = crate::at::tests::ClientMock::default();
+        // 4 messages stored across slots 1..=5 (slot 2 empty), keep newest 2.
+        client
+            .results
+            .push_back(Ok(b"+CPMS: \"SM\",4,20,\"SM\",4,20,\"SM\",4,20\r\n"));
+        // Slot 1: 2026-01-03 (newest)
+        client.results.push_back(Ok(
+            b"+CMGR: \"REC READ\",\"002B0031\",\"\",\"26/01/03,10:00:00+00\"\r\n0061\r\n",
+        ));
+        // Slot 2: empty
+        client.results.push_back(Err(atat::InternalError::Error));
+        // Slot 3: 2026-01-01 (oldest -> delete)
+        client.results.push_back(Ok(
+            b"+CMGR: \"REC READ\",\"002B0031\",\"\",\"26/01/01,10:00:00+00\"\r\n0062\r\n",
+        ));
+        // Slot 4: 2026-01-04 (newest)
+        client.results.push_back(Ok(
+            b"+CMGR: \"REC UNREAD\",\"002B0031\",\"\",\"26/01/04,10:00:00+00\"\r\n0063\r\n",
+        ));
+        // Slot 5: 2026-01-02 (second oldest -> delete)
+        client.results.push_back(Ok(
+            b"+CMGR: \"REC READ\",\"002B0031\",\"\",\"26/01/02,10:00:00+00\"\r\n0064\r\n",
+        ));
+        // Deletes for slots 3 and 5
+        client.results.push_back(Ok(b""));
+        client.results.push_back(Ok(b""));
+        let mut pico = crate::at::tests::PicoMock::default();
+
+        assert_eq!(2, prune_old_sms(&mut client, &mut pico, 2).await);
+        assert_eq!(
+            client
+                .sent_commands
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<alloc::vec::Vec<_>>(),
+            alloc::vec![
+                "AT+CPMS?\r",
+                "AT+CMGR=1,1\r",
+                "AT+CMGR=2,1\r",
+                "AT+CMGR=3,1\r",
+                "AT+CMGR=4,1\r",
+                "AT+CMGR=5,1\r",
+                "AT+CMGD=3,0\r",
+                "AT+CMGD=5,0\r",
+            ]
+        );
     }
 }
