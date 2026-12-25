@@ -3,6 +3,11 @@ name = "tATA-pico"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = ["rp2040"]
+rp2040 = ["embassy-rp/rp2040"]
+rp2350 = ["embassy-rp/rp235xa"]
+
 [dependencies]
 pico-lib = { path = "../pico-lib" }
 
@@ -22,7 +27,6 @@ embassy-rp = { version = "0.10.0", features = [
     "unstable-pac",
     "time-driver",
     "critical-section-impl",
-    "rp2040",
 ] }
 embassy-futures = { version = "0.1.2" }
 

@@ -4,13 +4,13 @@
 
 **tATA (the Anti Theft Auto)** is a car anti-theft/tracking project with two parts:
 
-- **`pico/`** — Active, unfinished `#![no_std]` Rust rewrite of the Protector firmware for a Raspberry Pi Pico (RP2040) paired with a Waveshare Pico-SIM868 GSM/GPRS/GNSS module.
+- **`pico/`** — Active, unfinished `#![no_std]` Rust rewrite of the Protector firmware for a Raspberry Pi Pico (RP2040, default) or Pico 2 (RP2350) paired with a Waveshare Pico-SIM868 GSM/GPRS/GNSS module.
 - **`app/`** — Legacy Android Studio/Gradle companion app (*Watcher SMS*, 2014–2018). Keep it untouched unless explicitly asked; it defines the existing SMS wire format that `pico/` preserves for compatibility.
 
 ## Repository Layout
 
 - `pico/Cargo.toml` — Cargo workspace (`resolver = "3"`, members: `app`, `pico-lib`).
-- `pico/app/` (`tATA-pico`) — RP2040 firmware binary built for `thumbv6m-none-eabi` (configured in `pico/app/.cargo/config.toml`). Uses `embassy-rp`, `embassy-executor`, `embassy-time`, `embassy-sync`, `atat`, `defmt`/`defmt-rtt`, `panic-probe`, and a 4 KiB `embedded_alloc::LlffHeap`.
+- `pico/app/` (`tATA-pico`) — RP2040/RP2350 firmware binary. Default feature is `rp2040` (`thumbv6m-none-eabi`, configured in `pico/app/.cargo/config.toml`); pass `--target thumbv8m.main-none-eabihf --no-default-features --features rp2350` for Pico 2 (RP2350A). Uses `embassy-rp`, `embassy-executor`, `embassy-time`, `embassy-sync`, `atat`, `defmt`/`defmt-rtt`, `panic-probe`, and a 4 KiB `embedded_alloc::LlffHeap`.
 - `pico/pico-lib/` — `#![no_std]` + `extern crate alloc` library containing:
   - `at.rs` — `PicoHW` hardware abstraction trait, `NoResponse`, and test mocks (`ClientMock`, `PicoMock`, `cmd_serialization_tests!`).
   - `urc.rs` — `Urc` enum of all unsolicited result codes.
@@ -31,13 +31,16 @@
 
 ## Build, Test, and Format Commands
 
-All Rust crates use **Rust edition 2024**. `rust-toolchain.toml` configures components `rustfmt`, `rustc-dev`, and target `thumbv6m-none-eabi`.
+All Rust crates use **Rust edition 2024**. `rust-toolchain.toml` configures components `rustfmt`, `rustc-dev`, and targets `thumbv6m-none-eabi`, `thumbv8m.main-none-eabihf`.
 
 CI (`.github/workflows/rust.yaml`) runs these exact checks:
 
 ```shell
-# Build RP2040 firmware
+# Build RP2040 firmware (Pico 1, default)
 cd pico/app && cargo build
+
+# Build RP2350 firmware (Pico 2)
+cd pico/app && cargo build --target thumbv8m.main-none-eabihf --no-default-features --features rp2350
 
 # Run unit and async tests on the host
 cd pico/pico-lib && cargo test
@@ -83,10 +86,11 @@ probe-rs attach --chip RP2040 pico/target/thumbv6m-none-eabi/debug/tATA-pico
   - `$TATA` — machine-encoded (`WatcherMachine`)
 - Outgoing machine SMS responses use `$tATA/<serialized Protector>` (expected by `app/WatcherSMS/.../SmsIntentService.java`).
 
-### RP2040 Hardware Details (`pico/app/src/main.rs`)
+### Hardware Details (`pico/app/src/main.rs`)
 - Pins: LED `PIN_25`, SIM868 PWRKEY `PIN_14`, UART0 TX `PIN_0` / RX `PIN_1`, ADC `PIN_26` + internal temp sensor.
 - Watchdog: 6000 ms timeout, fed every 2000 ms by `watchdog_task`.
-- Persistent storage: last 64 KiB of flash (`STORAGE` `0x101F0000..0x10200000` in `pico/app/memory.x`) via `FlashStore` / `sequential-storage` (`MapStorage`, `postcard` versioned records for `Configuration` and `DeviceStatus`). Default config values (`+36301234567`, `12345`, `online`) are written on blank flash and configurable at runtime via `$tATA/config/<password>/...`.
+- Board clock (`BoardClock`): `Rtc` (`RTC_IRQ`) on `rp2040`, `AonTimer` (`POWMAN_IRQ_TIMER`) on `rp2350`.
+- Persistent storage: last 64 KiB of flash (`STORAGE` `0x101F0000..0x10200000` in `pico/app/memory-rp2040.x`, `0x103F0000..0x10400000` in `pico/app/memory-rp2350.x`, selected in `pico/app/build.rs`) via `FlashStore` / `sequential-storage` (`MapStorage`, `postcard` versioned records for `Configuration` and `DeviceStatus`). Default config values (`+36301234567`, `12345`, `online`) are written on blank flash and configurable at runtime via `$tATA/config/<password>/...`.
 
 ## Secrets & Safety
 - Never commit real phone numbers, SIM PINs, APNs with credentials, `google-services.json`, `api_keys.xml`, or `phonenum.h` (`.gitignore` already ignores `phonenum.h`).
