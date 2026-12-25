@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">tATA</string>
+    <string name="notification_channel_name">tATA Riasztások</string>
+    <string name="notification_text">A nyomkövető állapota frissült.</string>
+    <string name="status_park_detected">Parkolás érzékelve.</string>
+    <string name="status_park_location_updated">Parkolási hely frissítve.</string>
+    <string name="status_car_theft">Autólopás érzékelve! Az autó elhagyta a parkolási zónát.</string>
+    <string name="status_low_battery">A nyomkövető akkumulátora merül.</string>
+    <string name="map_service">Szolgáltatás kapcsoló</string>
+    <string name="map_parking">Parkolás kapcsoló</string>
+    <string name="map_refresh">Helyzet frissítése</string>
+    <string name="map_my_location">Saját helyzetem</string>
+    <string name="map_switch_dark">Váltás sötét térképre</string>
+    <string name="map_switch_light">Váltás világos térképre</string>
+    <string name="map_navigate">Navigálás az autóhoz</string>
+    <string name="map_car">Autó középre</string>
+    <string name="map_park">Parkolózóna középre</string>
+    <string name="map_call_me">Visszahívás kérése</string>
+    <string name="map_call_device">Nyomkövető hívása</string>
+    <string name="map_settings">Beállítások</string>
+    <string name="car_marker_title">Autó helyzete</string>
+    <string name="park_marker_title">Parkolási zóna</string>
+    <string name="settings_title">Beállítások</string>
+    <string name="device_config_title">Eszköz beállítások</string>
+    <string name="select_device">Eszköz kiválasztása</string>
+    <string name="no_devices_prompt">Nincs eszköz — koppintson a hozzáadáshoz</string>
+    <string name="manage_devices">Eszközök hozzáadása / szerkesztése</string>
+    <string name="add_device">Eszköz hozzáadása</string>
+    <string name="delete_device">Törlés</string>
+    <string name="delete_device_title">Eszköz törlése?</string>
+    <string name="device_name_label">Eszköz neve (kötelező)</string>
+    <string name="pick_from_contacts">Kiválasztás a névjegyzékből</string>
+</resources>

@@ -1,0 +1,925 @@
+package com.tomicooler.tata.app.ui
+
+import android.Manifest
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.text.format.DateUtils
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.PhoneCallback
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.DirectionsCar
+import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.LocalParking
+import androidx.compose.material.icons.filled.MyLocation
+import androidx.compose.material.icons.filled.Navigation
+import androidx.compose.material.icons.filled.PowerSettingsNew
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FilledTonalIconToggleButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.tomicooler.tata.app.R
+import com.tomicooler.tata.app.data.CarState
+import com.tomicooler.tata.app.data.DeviceState
+import com.tomicooler.tata.app.data.INITIAL_PHONE_RADIUS_METERS
+import com.tomicooler.tata.app.data.ParkState
+import com.tomicooler.tata.app.data.PhoneCoordinates
+import com.tomicooler.tata.app.data.PhoneLocationProvider
+import com.tomicooler.tata.app.data.TataUiState
+import kotlinx.coroutines.launch
+import org.maplibre.android.annotations.MarkerOptions
+import org.maplibre.android.annotations.PolygonOptions
+import org.maplibre.android.camera.CameraUpdateFactory
+import org.maplibre.android.geometry.LatLng
+import org.maplibre.android.geometry.LatLngBounds
+import org.maplibre.android.maps.MapLibreMap
+import org.maplibre.android.maps.MapView
+import org.maplibre.android.maps.Style
+import org.maplibre.android.style.layers.CircleLayer
+import org.maplibre.android.style.layers.PropertyFactory.circleColor
+import org.maplibre.android.style.layers.PropertyFactory.circleOpacity
+import org.maplibre.android.style.layers.PropertyFactory.circleRadius
+import org.maplibre.android.style.layers.PropertyFactory.circleStrokeColor
+import org.maplibre.android.style.layers.PropertyFactory.circleStrokeWidth
+import org.maplibre.android.style.sources.GeoJsonSource
+import org.maplibre.geojson.Point
+import kotlin.math.asin
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.sin
+
+private const val MAPLIBRE_STYLE_LIGHT_URL = "https://tiles.openfreemap.org/styles/liberty"
+private const val MAPLIBRE_STYLE_DARK_URL = "https://tiles.openfreemap.org/styles/dark"
+private const val DEFAULT_ZOOM = 15.0
+private const val FALLBACK_PHONE_ZOOM = 11.5
+private const val PHONE_LOCATION_SOURCE_ID = "phone-location-source"
+private const val PHONE_LOCATION_HALO_LAYER_ID = "phone-location-halo-layer"
+private const val PHONE_LOCATION_DOT_LAYER_ID = "phone-location-dot-layer"
+
+@Composable
+fun MapScreen(
+    state: TataUiState,
+    onSelectDevice: (String) -> Unit,
+    onSetMapDarkTheme: (Boolean) -> Unit,
+    onToggleService: () -> Unit,
+    onTogglePark: () -> Unit,
+    onRefresh: () -> Unit,
+    onCallMe: () -> Unit,
+    onOpenSettings: () -> Unit,
+) {
+    val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
+    var mapRef by remember { mutableStateOf<MapLibreMap?>(null) }
+    val selectedDevice = state.selectedDevice
+    val hasDevice = selectedDevice != null
+    val isMapDark = state.mapDarkTheme ?: isSystemInDarkTheme()
+    val mapStyleUrl = if (isMapDark) MAPLIBRE_STYLE_DARK_URL else MAPLIBRE_STYLE_LIGHT_URL
+
+    var hasLocationPermission by remember {
+        mutableStateOf(PhoneLocationProvider.hasLocationPermission(context))
+    }
+    var phoneLocation by remember { mutableStateOf<PhoneCoordinates?>(null) }
+    var locationLookupDone by remember { mutableStateOf(false) }
+    var pendingGoToMyLocation by remember { mutableStateOf(false) }
+
+    var pendingCenterDeviceId by remember { mutableStateOf<String?>(null) }
+    var pendingCenterSeq by remember { mutableIntStateOf(0) }
+    var pendingDirectCallNumber by remember { mutableStateOf<String?>(null) }
+
+    fun animateToPhoneLocation(coords: PhoneCoordinates) {
+        mapRef?.animateCamera(
+            CameraUpdateFactory.newLatLngZoom(
+                LatLng(coords.latitude, coords.longitude),
+                DEFAULT_ZOOM,
+            ),
+        )
+    }
+
+    fun startPhoneCall(phoneNumber: String, direct: Boolean) {
+        val action = if (direct) Intent.ACTION_CALL else Intent.ACTION_DIAL
+        val intent = Intent(action, Uri.parse("tel:${Uri.encode(phoneNumber)}"))
+        try {
+            context.startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(context, "No phone app available", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val callPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        val number = pendingDirectCallNumber ?: return@rememberLauncherForActivityResult
+        pendingDirectCallNumber = null
+        startPhoneCall(number, direct = granted)
+    }
+
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) {
+        val granted = PhoneLocationProvider.hasLocationPermission(context)
+        hasLocationPermission = granted
+        if (!granted) {
+            locationLookupDone = true
+            if (pendingGoToMyLocation) {
+                pendingGoToMyLocation = false
+                Toast.makeText(
+                    context,
+                    "Location permission is required to show your location",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (!hasLocationPermission) {
+            locationPermissionLauncher.launch(
+                arrayOf(
+                    Manifest.permission.ACCESS_COARSE_LOCATION,
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                ),
+            )
+        }
+    }
+
+    LaunchedEffect(hasLocationPermission) {
+        if (hasLocationPermission) {
+            val cached = PhoneLocationProvider.getLastKnownLocation(context)
+            if (cached != null) {
+                phoneLocation = cached
+                locationLookupDone = true
+                if (pendingGoToMyLocation) {
+                    pendingGoToMyLocation = false
+                    animateToPhoneLocation(cached)
+                }
+            } else {
+                launch {
+                    val current = PhoneLocationProvider.getCurrentLocation(context)
+                    if (current != null) {
+                        phoneLocation = current
+                        if (pendingGoToMyLocation) {
+                            pendingGoToMyLocation = false
+                            animateToPhoneLocation(current)
+                        }
+                    } else if (pendingGoToMyLocation) {
+                        pendingGoToMyLocation = false
+                        Toast.makeText(
+                            context,
+                            "Current location unavailable",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                    locationLookupDone = true
+                }
+            }
+
+            PhoneLocationProvider.locationUpdates(context).collect { coords ->
+                phoneLocation = coords
+                locationLookupDone = true
+                if (pendingGoToMyLocation) {
+                    pendingGoToMyLocation = false
+                    animateToPhoneLocation(coords)
+                }
+            }
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        MapLibreContainer(
+            styleUrl = mapStyleUrl,
+            selectedDeviceId = selectedDevice?.id,
+            carLocation = selectedDevice?.carLocation,
+            parkLocation = selectedDevice?.parkLocation,
+            carTitle = selectedDevice?.name?.ifBlank { null }
+                ?: stringResource(R.string.car_marker_title),
+            parkTitle = stringResource(R.string.park_marker_title),
+            phoneLocation = phoneLocation,
+            locationLookupDone = locationLookupDone,
+            pendingCenterDeviceId = pendingCenterDeviceId,
+            pendingCenterSeq = pendingCenterSeq,
+            onDeviceCentered = { pendingCenterDeviceId = null },
+            onMapReady = { mapRef = it },
+        )
+
+        // Top overlay: Device selector with + button on row 1, Service/Park toggles & Refresh on row 2
+        Column(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            DeviceSelectorBar(
+                devices = state.devices,
+                selectedDevice = selectedDevice,
+                onSelectDevice = { deviceId ->
+                    pendingCenterDeviceId = deviceId
+                    pendingCenterSeq++
+                    onSelectDevice(deviceId)
+                },
+                onManageDevices = onOpenSettings,
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.Top,
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    shadowElevation = 4.dp,
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                ) {
+                    Row(modifier = Modifier.padding(4.dp)) {
+                        val serviceEnabled = selectedDevice?.serviceEnabled == true
+                        FilledTonalIconToggleButton(
+                            checked = serviceEnabled,
+                            enabled = hasDevice,
+                            onCheckedChange = { onToggleService() },
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.PowerSettingsNew,
+                                contentDescription = stringResource(R.string.map_service),
+                                tint = if (serviceEnabled) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.outline
+                                },
+                            )
+                        }
+                        val hasPark = selectedDevice?.parkLocation != null
+                        FilledTonalIconToggleButton(
+                            checked = hasPark,
+                            enabled = hasDevice,
+                            onCheckedChange = { onTogglePark() },
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.LocalParking,
+                                contentDescription = stringResource(R.string.map_parking),
+                                tint = if (hasPark) {
+                                    MaterialTheme.colorScheme.secondary
+                                } else {
+                                    MaterialTheme.colorScheme.outline
+                                },
+                            )
+                        }
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FloatingMapIconButton(
+                        icon = if (isMapDark) Icons.Default.LightMode else Icons.Default.DarkMode,
+                        contentDescription = stringResource(
+                            if (isMapDark) R.string.map_switch_light else R.string.map_switch_dark,
+                        ),
+                        onClick = { onSetMapDarkTheme(!isMapDark) },
+                    )
+                    FloatingMapIconButton(
+                        icon = Icons.Default.Refresh,
+                        contentDescription = stringResource(R.string.map_refresh),
+                        enabled = hasDevice,
+                        onClick = onRefresh,
+                    )
+                    FloatingMapIconButton(
+                        icon = Icons.Default.MyLocation,
+                        contentDescription = stringResource(R.string.map_my_location),
+                        onClick = {
+                            if (!hasLocationPermission) {
+                                pendingGoToMyLocation = true
+                                locationPermissionLauncher.launch(
+                                    arrayOf(
+                                        Manifest.permission.ACCESS_COARSE_LOCATION,
+                                        Manifest.permission.ACCESS_FINE_LOCATION,
+                                    ),
+                                )
+                            } else {
+                                val known = phoneLocation
+                                if (known != null) {
+                                    animateToPhoneLocation(known)
+                                } else {
+                                    coroutineScope.launch {
+                                        val current = PhoneLocationProvider.getCurrentLocation(context)
+                                        if (current != null) {
+                                            phoneLocation = current
+                                            animateToPhoneLocation(current)
+                                        } else {
+                                            Toast.makeText(
+                                                context,
+                                                "Current location unavailable",
+                                                Toast.LENGTH_SHORT,
+                                            ).show()
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    )
+                }
+            }
+        }
+
+        // Bottom-left: Status chip + action bar (Navigate, Center Car, Center Park, Call Me, Call)
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .navigationBarsPadding()
+                .padding(start = 12.dp, bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            StatusCard(device = selectedDevice)
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FloatingMapIconButton(
+                    icon = Icons.Default.Navigation,
+                    contentDescription = stringResource(R.string.map_navigate),
+                    enabled = selectedDevice?.carLocation != null,
+                    onClick = {
+                        val car = selectedDevice?.carLocation ?: return@FloatingMapIconButton
+                        val label = Uri.encode(selectedDevice.name.ifBlank { "Car" })
+                        val uri = Uri.parse(
+                            "geo:${car.latitude},${car.longitude}?q=${car.latitude},${car.longitude}($label)",
+                        )
+                        context.startActivity(Intent(Intent.ACTION_VIEW, uri))
+                    },
+                )
+                FloatingMapIconButton(
+                    icon = Icons.Default.DirectionsCar,
+                    contentDescription = stringResource(R.string.map_car),
+                    enabled = selectedDevice?.carLocation != null,
+                    onClick = {
+                        val car = selectedDevice?.carLocation ?: return@FloatingMapIconButton
+                        mapRef?.animateCamera(
+                            CameraUpdateFactory.newLatLngZoom(
+                                LatLng(car.latitude, car.longitude),
+                                DEFAULT_ZOOM,
+                            ),
+                        )
+                    },
+                )
+                FloatingMapIconButton(
+                    icon = Icons.Default.LocalParking,
+                    contentDescription = stringResource(R.string.map_park),
+                    enabled = selectedDevice?.parkLocation != null,
+                    onClick = {
+                        val park = selectedDevice?.parkLocation ?: return@FloatingMapIconButton
+                        mapRef?.animateCamera(
+                            CameraUpdateFactory.newLatLngZoom(
+                                LatLng(park.latitude, park.longitude),
+                                DEFAULT_ZOOM,
+                            ),
+                        )
+                    },
+                )
+                FloatingMapIconButton(
+                    icon = Icons.AutoMirrored.Filled.PhoneCallback,
+                    contentDescription = stringResource(R.string.map_call_me),
+                    enabled = hasDevice,
+                    onClick = onCallMe,
+                )
+                FloatingMapIconButton(
+                    icon = Icons.Default.Call,
+                    contentDescription = stringResource(R.string.map_call_device),
+                    enabled = selectedDevice?.pairPhoneNumber?.isNotBlank() == true,
+                    onClick = {
+                        val number = selectedDevice?.pairPhoneNumber?.trim()
+                            ?.ifEmpty { null } ?: return@FloatingMapIconButton
+                        val hasCallPerm = ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.CALL_PHONE,
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (hasCallPerm) {
+                            startPhoneCall(number, direct = true)
+                        } else {
+                            pendingDirectCallNumber = number
+                            callPermissionLauncher.launch(Manifest.permission.CALL_PHONE)
+                        }
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeviceSelectorBar(
+    devices: List<DeviceState>,
+    selectedDevice: DeviceState?,
+    onSelectDevice: (String) -> Unit,
+    onManageDevices: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var expanded by remember { mutableStateOf(false) }
+
+    Box(modifier = modifier) {
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            shadowElevation = 4.dp,
+            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp),
+        ) {
+            if (devices.isEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clickable { onManageDevices() }
+                        .padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.DirectionsCar,
+                        contentDescription = stringResource(R.string.select_device),
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                    Text(
+                        text = stringResource(R.string.no_devices_prompt),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Icon(
+                        imageVector = Icons.Default.Add,
+                        contentDescription = stringResource(R.string.manage_devices),
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .clickable { expanded = true }
+                            .padding(start = 12.dp, end = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.DirectionsCar,
+                            contentDescription = stringResource(R.string.select_device),
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                        Text(
+                            text = selectedDevice?.name.orEmpty(),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Icon(
+                            imageVector = Icons.Default.ArrowDropDown,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+
+                    VerticalDivider(
+                        modifier = Modifier.padding(vertical = 10.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant,
+                    )
+
+                    IconButton(onClick = onManageDevices) {
+                        Icon(
+                            imageVector = Icons.Default.Add,
+                            contentDescription = stringResource(R.string.manage_devices),
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
+            }
+        }
+
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+        ) {
+            devices.forEach { device ->
+                val isSelected = device.id == selectedDevice?.id
+                DropdownMenuItem(
+                    text = {
+                        Column {
+                            Text(
+                                text = device.name,
+                                style = MaterialTheme.typography.bodyLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = device.pairPhoneNumber,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    },
+                    trailingIcon = {
+                        if (isSelected) {
+                            Icon(
+                                imageVector = Icons.Default.Check,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    },
+                    onClick = {
+                        expanded = false
+                        onSelectDevice(device.id)
+                    },
+                )
+            }
+            HorizontalDivider()
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.manage_devices)) },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Default.Add,
+                        contentDescription = null,
+                    )
+                },
+                onClick = {
+                    expanded = false
+                    onManageDevices()
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun FloatingMapIconButton(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    contentDescription: String,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        shadowElevation = if (enabled) 4.dp else 2.dp,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (enabled) {
+                MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+            } else {
+                MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
+            },
+        ),
+        color = if (enabled) {
+            MaterialTheme.colorScheme.surface.copy(alpha = 0.96f)
+        } else {
+            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.92f)
+        },
+        modifier = Modifier.size(48.dp),
+    ) {
+        FilledIconButton(
+            onClick = onClick,
+            enabled = enabled,
+            modifier = Modifier.fillMaxSize(),
+            shape = RoundedCornerShape(12.dp),
+            colors = IconButtonDefaults.filledIconButtonColors(
+                containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+                contentColor = MaterialTheme.colorScheme.onSurface,
+                disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.92f),
+                disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+            ),
+        ) {
+            Icon(imageVector = icon, contentDescription = contentDescription)
+        }
+    }
+}
+
+@Composable
+private fun StatusCard(device: DeviceState?, modifier: Modifier = Modifier) {
+    if (device == null) return
+    val hasContent = device.carLocation != null ||
+        device.pendingStatusMessage != null ||
+        device.lastUpdateMs > 0L
+    if (!hasContent) return
+
+    ElevatedCard(modifier = modifier) {
+        Column(
+            modifier = Modifier
+                .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.92f))
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            device.carLocation?.let { car ->
+                val pct = (car.battery * 100f).toInt().coerceIn(0, 100)
+                val acc = car.accuracyMeters.toInt()
+                Text(
+                    text = "Battery $pct% · ±${acc}m",
+                    style = MaterialTheme.typography.labelLarge,
+                )
+            }
+            if (device.lastUpdateMs > 0L) {
+                val rel = DateUtils.getRelativeTimeSpanString(device.lastUpdateMs)
+                Text(
+                    text = "Updated $rel",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            device.pendingStatusMessage?.let { msg ->
+                Text(
+                    text = msg,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+        }
+    }
+}
+
+@Suppress("DEPRECATION")
+@Composable
+private fun MapLibreContainer(
+    styleUrl: String,
+    selectedDeviceId: String?,
+    carLocation: CarState?,
+    parkLocation: ParkState?,
+    carTitle: String,
+    parkTitle: String,
+    phoneLocation: PhoneCoordinates?,
+    locationLookupDone: Boolean,
+    pendingCenterDeviceId: String?,
+    pendingCenterSeq: Int,
+    onDeviceCentered: () -> Unit,
+    onMapReady: (MapLibreMap) -> Unit,
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val mapView = remember { MapView(context) }
+    var map by remember { mutableStateOf<MapLibreMap?>(null) }
+    var mapStyle by remember { mutableStateOf<Style?>(null) }
+    var appliedStyleUrl by remember { mutableStateOf<String?>(null) }
+    var initialCameraSet by remember { mutableStateOf(false) }
+
+    DisposableEffect(lifecycleOwner, mapView) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_CREATE -> mapView.onCreate(null)
+                Lifecycle.Event.ON_START -> mapView.onStart()
+                Lifecycle.Event.ON_RESUME -> mapView.onResume()
+                Lifecycle.Event.ON_PAUSE -> mapView.onPause()
+                Lifecycle.Event.ON_STOP -> mapView.onStop()
+                Lifecycle.Event.ON_DESTROY -> mapView.onDestroy()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    // Load or switch the MapLibre style (light/dark) and re-attach the phone location layers.
+    LaunchedEffect(map, styleUrl) {
+        val libreMap = map ?: return@LaunchedEffect
+        if (appliedStyleUrl == styleUrl) return@LaunchedEffect
+        appliedStyleUrl = styleUrl
+        libreMap.setStyle(styleUrl) { loadedStyle ->
+            ensurePhoneLocationLayers(loadedStyle)
+            mapStyle = loadedStyle
+        }
+    }
+
+    // Keep the Google Maps-style blue dot updated whenever the style or phone location changes.
+    LaunchedEffect(mapStyle, phoneLocation) {
+        val style = mapStyle ?: return@LaunchedEffect
+        val coords = phoneLocation ?: return@LaunchedEffect
+        updatePhoneLocationDot(style, coords)
+    }
+
+    // On initial app load, zoom to the phone's current location (~5 km radius).
+    LaunchedEffect(map, phoneLocation) {
+        val libreMap = map ?: return@LaunchedEffect
+        val coords = phoneLocation ?: return@LaunchedEffect
+        if (!initialCameraSet) {
+            zoomToPhoneRadius(mapView, libreMap, coords)
+            initialCameraSet = true
+        }
+    }
+
+    // If phone location isn't available (permission denied or no fix), fall back to selected device.
+    LaunchedEffect(map, locationLookupDone, phoneLocation, carLocation, parkLocation) {
+        val libreMap = map ?: return@LaunchedEffect
+        if (initialCameraSet || !locationLookupDone || phoneLocation != null) return@LaunchedEffect
+        val target = carLocation?.let { LatLng(it.latitude, it.longitude) }
+            ?: parkLocation?.let { LatLng(it.latitude, it.longitude) }
+        if (target != null) {
+            libreMap.moveCamera(CameraUpdateFactory.newLatLngZoom(target, DEFAULT_ZOOM))
+            initialCameraSet = true
+        }
+    }
+
+    // When the user explicitly selects a device in the dropdown, center on that device's location.
+    LaunchedEffect(map, pendingCenterDeviceId, pendingCenterSeq, selectedDeviceId, carLocation, parkLocation) {
+        val libreMap = map ?: return@LaunchedEffect
+        val targetId = pendingCenterDeviceId ?: return@LaunchedEffect
+        if (selectedDeviceId != targetId) return@LaunchedEffect
+        val target = carLocation?.let { LatLng(it.latitude, it.longitude) }
+            ?: parkLocation?.let { LatLng(it.latitude, it.longitude) }
+        if (target != null) {
+            libreMap.animateCamera(CameraUpdateFactory.newLatLngZoom(target, DEFAULT_ZOOM))
+            initialCameraSet = true
+        }
+        onDeviceCentered()
+    }
+
+    AndroidView(
+        factory = {
+            mapView.apply {
+                getMapAsync { libreMap ->
+                    map = libreMap
+                    onMapReady(libreMap)
+                }
+            }
+        },
+        update = {
+            val libreMap = map ?: return@AndroidView
+            // Reference selectedDeviceId and mapStyle so switching devices or themes refreshes markers.
+            @Suppress("UNUSED_VARIABLE")
+            val deviceId = selectedDeviceId
+            @Suppress("UNUSED_VARIABLE")
+            val currentStyle = mapStyle
+            libreMap.clear()
+
+            parkLocation?.let { park ->
+                val center = LatLng(park.latitude, park.longitude)
+                val ring = circlePolygon(center, park.accuracyMeters.toDouble())
+                libreMap.addPolygon(
+                    PolygonOptions()
+                        .addAll(ring)
+                        .fillColor(android.graphics.Color.argb(55, 0, 137, 123))
+                        .strokeColor(android.graphics.Color.rgb(0, 137, 123)),
+                )
+                libreMap.addMarker(
+                    MarkerOptions()
+                        .position(center)
+                        .title(parkTitle)
+                        .snippet("Radius ${park.accuracyMeters.toInt()} m"),
+                )
+            }
+
+            carLocation?.let { car ->
+                val pos = LatLng(car.latitude, car.longitude)
+                val pct = (car.battery * 100f).toInt().coerceIn(0, 100)
+                libreMap.addMarker(
+                    MarkerOptions()
+                        .position(pos)
+                        .title(carTitle)
+                        .snippet("±${car.accuracyMeters.toInt()} m · Battery $pct%"),
+                )
+            }
+        },
+        modifier = Modifier.fillMaxSize(),
+    )
+}
+
+private fun ensurePhoneLocationLayers(style: Style) {
+    if (style.getSource(PHONE_LOCATION_SOURCE_ID) == null) {
+        style.addSource(GeoJsonSource(PHONE_LOCATION_SOURCE_ID))
+    }
+    val googleBlue = android.graphics.Color.rgb(66, 133, 244)
+    if (style.getLayer(PHONE_LOCATION_HALO_LAYER_ID) == null) {
+        style.addLayer(
+            CircleLayer(PHONE_LOCATION_HALO_LAYER_ID, PHONE_LOCATION_SOURCE_ID).withProperties(
+                circleRadius(18f),
+                circleColor(googleBlue),
+                circleOpacity(0.22f),
+            ),
+        )
+    }
+    if (style.getLayer(PHONE_LOCATION_DOT_LAYER_ID) == null) {
+        style.addLayer(
+            CircleLayer(PHONE_LOCATION_DOT_LAYER_ID, PHONE_LOCATION_SOURCE_ID).withProperties(
+                circleRadius(7f),
+                circleColor(googleBlue),
+                circleStrokeWidth(2.5f),
+                circleStrokeColor(android.graphics.Color.WHITE),
+            ),
+        )
+    }
+}
+
+private fun updatePhoneLocationDot(style: Style, coords: PhoneCoordinates) {
+    ensurePhoneLocationLayers(style)
+    val source = style.getSourceAs<GeoJsonSource>(PHONE_LOCATION_SOURCE_ID) ?: return
+    source.setGeoJson(Point.fromLngLat(coords.longitude, coords.latitude))
+}
+
+private fun zoomToPhoneRadius(
+    mapView: MapView,
+    libreMap: MapLibreMap,
+    coords: PhoneCoordinates,
+) {
+    val box = PhoneLocationProvider.boundingBoxForRadius(
+        latitude = coords.latitude,
+        longitude = coords.longitude,
+        radiusMeters = INITIAL_PHONE_RADIUS_METERS,
+    )
+    val bounds = LatLngBounds.Builder()
+        .include(LatLng(box.north, box.east))
+        .include(LatLng(box.south, box.west))
+        .build()
+
+    if (mapView.width > 0 && mapView.height > 0) {
+        libreMap.moveCamera(CameraUpdateFactory.newLatLngBounds(bounds, 0))
+    } else {
+        mapView.post {
+            if (mapView.width > 0 && mapView.height > 0) {
+                libreMap.moveCamera(CameraUpdateFactory.newLatLngBounds(bounds, 0))
+            } else {
+                libreMap.moveCamera(
+                    CameraUpdateFactory.newLatLngZoom(
+                        LatLng(coords.latitude, coords.longitude),
+                        FALLBACK_PHONE_ZOOM,
+                    ),
+                )
+            }
+        }
+    }
+}
+
+private fun circlePolygon(center: LatLng, radiusMeters: Double, points: Int = 64): List<LatLng> {
+    val earthRadius = 6_371_000.0
+    val latRad = Math.toRadians(center.latitude)
+    val lonRad = Math.toRadians(center.longitude)
+    val angDist = radiusMeters / earthRadius
+    return (0 until points).map { i ->
+        val bearing = 2.0 * Math.PI * i / points
+        val pLat = asin(
+            sin(latRad) * cos(angDist) + cos(latRad) * sin(angDist) * cos(bearing),
+        )
+        val pLon = lonRad + atan2(
+            sin(bearing) * sin(angDist) * cos(latRad),
+            cos(angDist) - sin(latRad) * sin(pLat),
+        )
+        LatLng(Math.toDegrees(pLat), Math.toDegrees(pLon))
+    }
+}

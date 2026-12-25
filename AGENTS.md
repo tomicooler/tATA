@@ -5,7 +5,8 @@
 **tATA (the Anti Theft Auto)** is a car anti-theft/tracking project with two parts:
 
 - **`pico/`** — Active, unfinished `#![no_std]` Rust rewrite of the Protector firmware for a Raspberry Pi Pico (RP2040, default) or Pico 2 (RP2350) paired with a Waveshare Pico-SIM868 GSM/GPRS/GNSS module.
-- **`app/`** — Legacy Android Studio/Gradle companion app (*Watcher SMS*, 2014–2018). Keep it untouched unless explicitly asked; it defines the existing SMS wire format that `pico/` preserves for compatibility.
+- **`proto/tata.proto`** — Shared Protobuf v3 schema for `$Tata/<base64url_nopad>` SMS communication between firmware and Android app.
+- **`app/`** — Modern Kotlin / Jetpack Compose / MapLibre Android companion app (*tATA*, sideload APK). The legacy Java/Google Maps app is preserved on the `old-android-app` branch.
 
 ## Repository Layout
 
@@ -16,12 +17,12 @@
   - `urc.rs` — `Urc` enum of all unsolicited result codes.
   - `network.rs`, `call.rs`, `sms.rs`, `gps.rs`, `gsm.rs`, `battery.rs`, `location.rs` — SIM868 AT command structs, parsers, and async helpers.
   - `hexstr.rs` — UTF-8/UTF-16 (UCS2) hex string encoding/decoding (`UCS2HexString<N>`).
-  - `poro.rs` — `Protector` / `Watcher` wire serialization (`MachineDumper` / `MachineParser`) and human-readable formatting (`ProtectorHuman` / `WatcherHuman`).
+  - `protocol.rs` — Protobuf (`prost`) + URL-safe Base64 (`$Tata/<base64url_nopad>`) encoding/decoding from `proto/tata.proto`, plus human-readable `$tATA/...` command parsing and reply formatting.
   - `service.rs` — `Service`, `Configuration`, `DeviceStatus`, and SMS/call/location/parking/config business logic.
   - `store.rs` — `Store` trait, versioned `postcard` encode/decode helpers, and `StoreMock` for host tests.
   - `utils.rs` — Haversine distance, accuracy estimation, `send_command_logged`, and conversion helpers.
-- `pico/machine-derive/` — Proc-macro crate implementing `#[derive(MachineDumper, MachineParser)]` for named-field structs. Used as a path dependency by `pico-lib` (not listed in `pico/Cargo.toml` workspace members).
-- `app/` — Legacy Android modules: `TataPOJO` (Java wire protocol via `Parizer.java`), `WatcherCommon`, `WatcherSMS`, `About`.
+- `proto/tata.proto` — Shared Protobuf schema compiled by `pico/pico-lib/build.rs` (`prost-build`) and `app/app/build.gradle.kts` (`protobuf-gradle-plugin` + `protoc`).
+- `app/` — Kotlin / Jetpack Compose / Material 3 / MapLibre / DataStore Android app (`compileSdk 36`, `minSdk 26`, JDK 17).
 - `docs/` — Contains `download-pdfs.sh` (run via `make init-docs`) to fetch gitignored SIM800/SIM868 PDFs locally:
   - `SIM800_Series_AT_Command_Manual_V1.11.pdf`
   - `SIM800_Series_GSM_Location_Application_Note_V1.03.pdf`
@@ -79,12 +80,12 @@ probe-rs attach --chip RP2040 pico/target/thumbv6m-none-eabi/debug/tATA-pico
 - SMS handling uses UCS2 (UTF-16 big-endian hex) encoding via `hexstr::UCS2HexString<N>`.
 - Check the PDFs in `docs/` (when present) or the WaveShare/SIMCom links in `pico/README.md` before guessing AT command syntax, timeouts, or response formats.
 
-### Wire Protocol Compatibility (`poro.rs`)
-- `pico/pico-lib/src/poro.rs` must stay wire-compatible with `app/TataPOJO/src/main/java/com/tomicooler/tata/Parizer.java`. Do not alter struct field order, enum integer mappings, delimiters/escaping (` `, `_`, `*`, `;`, `t`, `f`), base-36 encoding, or precision constants (`F32_PRECISION = 1_000_000`, `F64_PRECISION = 10_000_000_000`) unless explicitly asked to make a breaking protocol change.
-- Incoming SMS commands use `<prefix>/<command>/<password>`:
-  - `$tATA` — human-readable (`WatcherHuman`: `location`, `call`, `park on`, `park off`, `service on`, `service off`)
-  - `$TATA` — machine-encoded (`WatcherMachine`)
-- Outgoing machine SMS responses use `$tATA/<serialized Protector>` (expected by `app/WatcherSMS/.../SmsIntentService.java`).
+### Wire Protocol (`proto/tata.proto` & `protocol.rs`)
+- Incoming SMS commands:
+  - `$Tata/<base64url_nopad>` — Protobuf `TataCommand` (`version = 1`, `password`, action `call | refresh | set_park | set_service | get_config | set_config`). Outgoing machine replies use `$Tata/<base64url_nopad>` Protobuf `ProtectorEvent` (`status | config | config_error`).
+  - `$tATA/<command>/<password>` — human-readable commands (`location`, `call`, `park on`, `park off`, `service on`, `service off`).
+  - `$tATA/config/<password>/<key>:<val>/...` — human-readable atomic config update.
+- `bytes` in `pico/pico-lib/Cargo.toml` enables `extra-platforms` so `prost` builds cleanly on `thumbv6m-none-eabi` (RP2040).
 
 ### Hardware Details (`pico/app/src/main.rs`)
 - Pins: LED `PIN_25`, SIM868 PWRKEY `PIN_14`, UART0 TX `PIN_0` / RX `PIN_1`, ADC `PIN_26` + internal temp sensor.

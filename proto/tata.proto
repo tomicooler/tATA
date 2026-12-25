@@ -1,0 +1,96 @@
+syntax = "proto3";
+
+package tata.v2;
+
+option java_package = "com.tomicooler.tata.proto";
+option java_multiple_files = true;
+
+// Wire format over SMS:
+//   Prefix: "$Tata/" + base64url_nopad(serialized_message)
+//   - Android -> Pico: "$Tata/" + base64url_nopad(TataCommand)
+//   - Pico -> Android: "$Tata/" + base64url_nopad(ProtectorEvent)
+//
+// Human-readable SMS commands ("$tATA/location/<pw>", "$tATA/config/<pw>/...")
+// remain supported separately on the firmware.
+
+message Position {
+  double latitude = 1;
+  double longitude = 2;
+}
+
+message CarLocation {
+  Position position = 1;
+  float accuracy = 2;
+  float battery = 3;
+  int64 timestamp_ms = 4;
+}
+
+message ParkLocation {
+  Position position = 1;
+  float accuracy = 2;
+}
+
+enum EventType {
+  EVENT_TYPE_UNSPECIFIED = 0;
+  EVENT_TYPE_PARKING_DETECTED = 1;
+  EVENT_TYPE_PARKING_UPDATED = 2;
+  EVENT_TYPE_CAR_THEFT_DETECTED = 3;
+  EVENT_TYPE_LOW_BATTERY = 4;
+}
+
+message StatusUpdate {
+  CarLocation car_location = 1;
+  ParkLocation park_location = 2;
+  EventType event_type = 3;
+  optional bool service_enabled = 4;
+}
+
+// Public device configuration (never includes sms_password).
+message DeviceConfig {
+  string phone_number = 1;
+  string apn = 2;
+  bool service_enabled = 3;
+  uint32 locator_poll_count = 4;
+  uint32 check_period_seconds = 5;
+  bool call_after_boot = 6;
+  bool debug_alerts = 7;
+  bool battery_alerts = 8;
+  bool detect_parking = 9;
+  uint32 keep_n_sms = 10;
+}
+
+// Partial config update (unset fields remain unchanged).
+message ConfigUpdate {
+  optional string phone_number = 1;
+  optional string sms_password = 2;
+  optional string apn = 3;
+  optional uint32 locator_poll_count = 4;
+  optional uint32 check_period_seconds = 5;
+  optional bool call_after_boot = 6;
+  optional bool debug_alerts = 7;
+  optional bool battery_alerts = 8;
+  optional bool detect_parking = 9;
+  optional uint32 keep_n_sms = 10;
+}
+
+message TataCommand {
+  uint32 version = 1;
+  string password = 2;
+  oneof action {
+    bool call = 3;
+    bool refresh = 4;
+    bool set_park = 5;
+    bool set_service = 6;
+    bool get_config = 7;
+    ConfigUpdate set_config = 8;
+  }
+}
+
+message ProtectorEvent {
+  uint32 version = 1;
+  oneof payload {
+    StatusUpdate status = 2;
+    DeviceConfig config = 3;
+    string config_error = 4;
+  }
+}

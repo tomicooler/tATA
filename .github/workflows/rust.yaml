@@ -15,6 +15,8 @@ jobs:
     steps:
     - uses: actions/checkout@v5
     - uses: actions-rust-lang/setup-rust-toolchain@v1
+    - name: Install protoc
+      run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
     - name: Build (Pico 1 / RP2040)
       run: cd pico/app && cargo build --verbose
     - name: Build (Pico 2 / RP2350)

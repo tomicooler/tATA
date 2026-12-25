@@ -10,7 +10,7 @@ pub mod gsm;
 pub mod hexstr;
 pub mod location;
 pub mod network;
-pub mod poro;
+pub mod protocol;
 pub mod service;
 pub mod sms;
 pub mod store;

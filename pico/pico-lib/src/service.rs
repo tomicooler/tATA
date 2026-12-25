@@ -9,9 +9,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::call::{dial_number, hangup};
 use crate::location::Location;
-use crate::poro::{
-    CarLocation, ParkLocation, Position, Protector, ProtectorHuman, ProtectorMachine, ReceiverInfo,
-    Watcher, WatcherHuman, WatcherMachine,
+use crate::protocol::{
+    Action, CarLocation, ConfigUpdate, DeviceConfig, EventType, HumanCommand, PROTOCOL_PREFIX,
+    PROTOCOL_VERSION, ParkLocation, Payload, Position, ProtectorEvent, StatusUpdate,
+    decode_command_payload, encode_event, format_human_status, parse_human_command,
 };
 use crate::sms::{SmsStat, read_sms, send_sms};
 use crate::store::Store;
@@ -42,7 +43,7 @@ pub struct Configuration {
 
     // Call the phone_number after boot
     pub call_after_boot: bool,
-    // Debug park location updates, car theft etc (with the Watcher Application)
+    // Debug park location updates, car theft etc (with the tATA app)
     pub debug_alerts: bool,
     // Send low battery alert
     pub battery_alerts: bool,
@@ -135,48 +136,121 @@ impl Configuration {
         )
     }
 
+    pub fn to_proto(&self) -> DeviceConfig {
+        DeviceConfig {
+            phone_number: self.phone_number.as_str().to_string(),
+            apn: self.apn.as_str().to_string(),
+            service_enabled: self.service_enabled,
+            locator_poll_count: self.locator_poll_count as u32,
+            check_period_seconds: self.check_period_seconds,
+            call_after_boot: self.call_after_boot,
+            debug_alerts: self.debug_alerts,
+            battery_alerts: self.battery_alerts,
+            detect_parking: self.detect_parking,
+            keep_n_sms: self.keep_n_sms,
+        }
+    }
+
+    fn set_phone(&mut self, value: &str) -> Result<(), &'static str> {
+        if !is_valid_phone(value) {
+            return Err("invalid phone");
+        }
+        self.phone_number = String::<30>::try_from(value).map_err(|_| "invalid phone")?;
+        Ok(())
+    }
+
+    fn set_password(&mut self, value: &str) -> Result<(), &'static str> {
+        if value.is_empty() || value.contains('/') {
+            return Err("invalid pass");
+        }
+        self.sms_password = String::<30>::try_from(value).map_err(|_| "invalid pass")?;
+        Ok(())
+    }
+
+    fn set_apn(&mut self, value: &str) -> Result<(), &'static str> {
+        self.apn = String::<50>::try_from(value).map_err(|_| "invalid apn")?;
+        Ok(())
+    }
+
+    fn set_polls(&mut self, polls: u32) -> Result<(), &'static str> {
+        if !(1..=60).contains(&polls) {
+            return Err("polls out of range 1..60");
+        }
+        self.locator_poll_count = polls as u8;
+        Ok(())
+    }
+
+    fn set_check_period_seconds(&mut self, secs: u32) -> Result<(), &'static str> {
+        if !(60..=3540).contains(&secs) {
+            return Err("checksecs out of range 60..3540");
+        }
+        self.check_period_seconds = secs;
+        Ok(())
+    }
+
+    fn set_keep_n_sms(&mut self, n: u32) -> Result<(), &'static str> {
+        if !(1..=100).contains(&n) {
+            return Err("keepsms out of range 1..100");
+        }
+        self.keep_n_sms = n;
+        Ok(())
+    }
+
     fn apply_kv(&mut self, key: &str, value: &str) -> Result<(), &'static str> {
         match key {
-            "phone" => {
-                if !is_valid_phone(value) {
-                    return Err("invalid phone");
-                }
-                self.phone_number = String::<30>::try_from(value).map_err(|_| "invalid phone")?;
-            }
-            "pass" => {
-                if value.is_empty() || value.contains('/') {
-                    return Err("invalid pass");
-                }
-                self.sms_password = String::<30>::try_from(value).map_err(|_| "invalid pass")?;
-            }
-            "apn" => {
-                self.apn = String::<50>::try_from(value).map_err(|_| "invalid apn")?;
-            }
+            "phone" => self.set_phone(value)?,
+            "pass" => self.set_password(value)?,
+            "apn" => self.set_apn(value)?,
             "dbg" => self.debug_alerts = parse_on_off(value)?,
             "bat" => self.battery_alerts = parse_on_off(value)?,
             "bootcall" => self.call_after_boot = parse_on_off(value)?,
             "polls" => {
-                let polls: u8 = value.parse().map_err(|_| "invalid polls")?;
-                if !(1..=60).contains(&polls) {
-                    return Err("polls out of range 1..60");
-                }
-                self.locator_poll_count = polls;
+                let polls: u32 = value.parse().map_err(|_| "invalid polls")?;
+                self.set_polls(polls)?;
             }
             "checksecs" => {
                 let secs: u32 = value.parse().map_err(|_| "invalid checksecs")?;
-                if !(60..=3540).contains(&secs) {
-                    return Err("checksecs out of range 60..3540");
-                }
-                self.check_period_seconds = secs;
+                self.set_check_period_seconds(secs)?;
             }
             "keepsms" => {
                 let n: u32 = value.parse().map_err(|_| "invalid keepsms")?;
-                if !(1..=100).contains(&n) {
-                    return Err("keepsms out of range 1..100");
-                }
-                self.keep_n_sms = n;
+                self.set_keep_n_sms(n)?;
             }
             _ => return Err("unknown config key"),
+        }
+        Ok(())
+    }
+
+    pub fn apply_proto_update(&mut self, update: &ConfigUpdate) -> Result<(), &'static str> {
+        if let Some(phone) = update.phone_number.as_deref() {
+            self.set_phone(phone)?;
+        }
+        if let Some(pass) = update.sms_password.as_deref() {
+            self.set_password(pass)?;
+        }
+        if let Some(apn) = update.apn.as_deref() {
+            self.set_apn(apn)?;
+        }
+        if let Some(polls) = update.locator_poll_count {
+            self.set_polls(polls)?;
+        }
+        if let Some(secs) = update.check_period_seconds {
+            self.set_check_period_seconds(secs)?;
+        }
+        if let Some(call_after_boot) = update.call_after_boot {
+            self.call_after_boot = call_after_boot;
+        }
+        if let Some(debug_alerts) = update.debug_alerts {
+            self.debug_alerts = debug_alerts;
+        }
+        if let Some(battery_alerts) = update.battery_alerts {
+            self.battery_alerts = battery_alerts;
+        }
+        if let Some(detect_parking) = update.detect_parking {
+            self.detect_parking = detect_parking;
+        }
+        if let Some(keep_n_sms) = update.keep_n_sms {
+            self.set_keep_n_sms(keep_n_sms)?;
         }
         Ok(())
     }
@@ -287,9 +361,23 @@ impl Service {
                     return;
                 };
 
+                if prefix == PROTOCOL_PREFIX {
+                    if parts.next().is_some() {
+                        return;
+                    }
+                    self.handle_proto_sms(client, pico, store, sms.phone_number.as_str(), command)
+                        .await;
+                    return;
+                }
+
                 if prefix == "$tATA" && command == "config" {
                     self.handle_config_sms(client, pico, store, sms.phone_number.as_str(), parts)
                         .await;
+                    return;
+                }
+
+                if prefix != "$tATA" {
+                    info!("not a tATA command");
                     return;
                 }
 
@@ -301,97 +389,132 @@ impl Service {
                     return;
                 }
 
-                let w: Option<Watcher> = match prefix {
-                    "$tATA" => {
-                        let p = WatcherHuman {};
-                        let w = p.parse(command.to_string());
-                        match w {
-                            Ok(w) => Some(Watcher {
-                                call: w.call,
-                                refresh: w.refresh,
-                                park: w.park,
-                                receiver: Some(ReceiverInfo {
-                                    source: crate::poro::Source::SmsHuman,
-                                    phone_number: sms.phone_number.to_string(),
-                                }),
-                                service: w.service,
-                            }),
-                            Err(e) => {
-                                info!("could not parse watcher human {}", e);
-                                None
-                            }
-                        }
-                    }
-                    "$TATA" => {
-                        let p = WatcherMachine {};
-                        let w = p.parse(command.to_string());
-                        match w {
-                            Ok(w) => Some(Watcher {
-                                call: w.call,
-                                refresh: w.refresh,
-                                park: w.park,
-                                receiver: Some(ReceiverInfo {
-                                    source: crate::poro::Source::SmsMachine,
-                                    phone_number: sms.phone_number.to_string(),
-                                }),
-                                service: w.service,
-                            }),
-                            Err(e) => {
-                                info!("could not parse watcher machine {}", e);
-                                None
-                            }
-                        }
-                    }
-                    _ => {
-                        info!("not a tATA command");
-                        None
-                    }
+                let Ok(cmd) = parse_human_command(command) else {
+                    info!("could not parse human command");
+                    return;
+                };
+                let Ok(phone_number) = String::<30>::try_from(sms.phone_number.as_str()) else {
+                    info!("sender phone number too long");
+                    return;
                 };
 
-                if let Some(w) = w {
-                    let receiver = w.receiver.unwrap();
-                    let Ok(phone_number) = String::<30>::try_from(receiver.phone_number.as_str())
-                    else {
-                        info!("sender phone number too long");
-                        return;
-                    };
-
-                    if let Some(s) = w.service {
-                        if self.cfg.service_enabled != s.value {
-                            self.cfg.service_enabled = s.value;
+                match cmd {
+                    HumanCommand::Location => {
+                        self.update_battery(client, pico, store).await;
+                        self.refresh(client, pico, store).await;
+                        self.send_human_status(client, pico, &phone_number).await;
+                    }
+                    HumanCommand::Call => {
+                        self.start_call(client, pico, &phone_number).await;
+                    }
+                    HumanCommand::Park(enable) => {
+                        self.apply_park(enable);
+                        store.save_status(&self.status).await;
+                    }
+                    HumanCommand::Service(enable) => {
+                        if self.cfg.service_enabled != enable {
+                            self.cfg.service_enabled = enable;
                             store.save_config(&self.cfg).await;
                         }
                     }
-
-                    let should_refresh = w.refresh.is_some_and(|r| r.value);
-                    if should_refresh {
-                        self.update_battery(client, pico, store).await;
-                        self.refresh(client, pico, store).await;
-                    }
-
-                    if let Some(p) = w.park {
-                        if p.value {
-                            if let Some(location) = self.status.location {
-                                self.save_park_location(location);
-                            } else {
-                                self.clear_park_location();
-                            }
-                        } else {
-                            self.clear_park_location();
-                        }
-                        store.save_status(&self.status).await;
-                    }
-
-                    if should_refresh {
-                        self.send_message(client, pico, &phone_number, &receiver.source, None)
-                            .await;
-                    }
-
-                    if w.call.is_some_and(|c| c.value) {
-                        self.start_call(client, pico, &phone_number).await;
-                    }
                 }
             }
+        }
+    }
+
+    async fn handle_proto_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW, S: Store>(
+        &mut self,
+        client: &mut T,
+        pico: &mut U,
+        store: &mut S,
+        sender: &str,
+        payload_b64: &str,
+    ) {
+        let cmd = match decode_command_payload(payload_b64) {
+            Ok(cmd) => cmd,
+            Err(e) => {
+                info!("Service: invalid proto command: {}", e);
+                return;
+            }
+        };
+        if self.cfg.sms_password != cmd.password.as_str() {
+            info!("invalid password");
+            return;
+        }
+        let Ok(phone_number) = String::<30>::try_from(sender) else {
+            info!("sender phone number too long");
+            return;
+        };
+
+        let Some(action) = cmd.action else {
+            return;
+        };
+
+        match action {
+            Action::Call(true) => {
+                self.start_call(client, pico, &phone_number).await;
+            }
+            Action::Refresh(true) => {
+                self.update_battery(client, pico, store).await;
+                self.refresh(client, pico, store).await;
+                self.send_proto_status(client, pico, &phone_number, EventType::Unspecified)
+                    .await;
+            }
+            Action::SetPark(enable) => {
+                self.apply_park(enable);
+                store.save_status(&self.status).await;
+                self.send_proto_status(client, pico, &phone_number, EventType::Unspecified)
+                    .await;
+            }
+            Action::SetService(enable) => {
+                if self.cfg.service_enabled != enable {
+                    self.cfg.service_enabled = enable;
+                    store.save_config(&self.cfg).await;
+                }
+                self.send_proto_status(client, pico, &phone_number, EventType::Unspecified)
+                    .await;
+            }
+            Action::GetConfig(true) => {
+                let event = ProtectorEvent {
+                    version: PROTOCOL_VERSION,
+                    payload: Some(Payload::Config(self.cfg.to_proto())),
+                };
+                self.send_proto_event(client, pico, &phone_number, &event)
+                    .await;
+            }
+            Action::SetConfig(update) => {
+                let mut next = self.cfg.clone();
+                let payload = match next.apply_proto_update(&update) {
+                    Ok(()) => {
+                        self.cfg = next;
+                        store.save_config(&self.cfg).await;
+                        Payload::Config(self.cfg.to_proto())
+                    }
+                    Err(e) => {
+                        info!("Service: proto config update rejected: {}", e);
+                        Payload::ConfigError(e.to_string())
+                    }
+                };
+                let event = ProtectorEvent {
+                    version: PROTOCOL_VERSION,
+                    payload: Some(payload),
+                };
+                self.send_proto_event(client, pico, &phone_number, &event)
+                    .await;
+            }
+            _ => (),
+        }
+    }
+
+    fn apply_park(&mut self, enable: bool) {
+        if enable {
+            if let Some(location) = self.status.location {
+                self.save_park_location(location);
+            } else {
+                self.clear_park_location();
+            }
+        } else {
+            self.clear_park_location();
         }
     }
 
@@ -544,7 +667,7 @@ impl Service {
         if let Some(p) = park_location {
             if is_distance_big_enough(&new_location, &p) {
                 // Car Theft detected
-                self.send_debug_message(client, pico, Some(crate::poro::Status::CarTheftDetected))
+                self.send_debug_message(client, pico, EventType::CarTheftDetected)
                     .await;
                 self.clear_park_location();
                 self.status.last_big_location_change = new_location.unix_timestamp_millis;
@@ -582,12 +705,8 @@ impl Service {
                     ) < p.accuracy
                     {
                         self.save_park_location(new_location);
-                        self.send_debug_message(
-                            client,
-                            pico,
-                            Some(crate::poro::Status::ParkingUpdated),
-                        )
-                        .await;
+                        self.send_debug_message(client, pico, EventType::ParkingUpdated)
+                            .await;
                     }
                 }
             }
@@ -600,12 +719,8 @@ impl Service {
                 {
                     // Parking detected
                     self.save_park_location(new_location);
-                    self.send_debug_message(
-                        client,
-                        pico,
-                        Some(crate::poro::Status::ParkingDetected),
-                    )
-                    .await;
+                    self.send_debug_message(client, pico, EventType::ParkingDetected)
+                        .await;
                 }
             } else {
                 self.status.last_big_location_change = new_location.unix_timestamp_millis;
@@ -643,95 +758,99 @@ impl Service {
         &self,
         client: &mut T,
         pico: &mut U,
-        status: Option<crate::poro::Status>,
+        event_type: EventType,
     ) {
         info!(
-            "Service: send debug message dbg='{}' phone='{}' status='{}'",
-            self.cfg.debug_alerts, &self.cfg.phone_number, status
+            "Service: send debug message dbg='{}' phone='{}' event_type='{}'",
+            self.cfg.debug_alerts, &self.cfg.phone_number, event_type as i32
         );
         if self.cfg.debug_alerts && !self.cfg.phone_number.is_empty() {
-            self.send_message(
+            self.send_proto_status(client, pico, &self.cfg.phone_number, event_type)
+                .await;
+        }
+    }
+
+    fn build_status_update(&self, event_type: EventType) -> StatusUpdate {
+        let car_location = self.status.location.as_ref().map(|l| CarLocation {
+            position: Some(Position {
+                latitude: l.latitude,
+                longitude: l.longitude,
+            }),
+            accuracy: l.accuracy as f32,
+            battery: self.status.battery,
+            timestamp_ms: l.unix_timestamp_millis,
+        });
+
+        let park_location = self.status.park_location.as_ref().map(|l| ParkLocation {
+            position: Some(Position {
+                latitude: l.latitude,
+                longitude: l.longitude,
+            }),
+            accuracy: l.accuracy as f32,
+        });
+
+        StatusUpdate {
+            car_location,
+            park_location,
+            event_type: event_type as i32,
+            service_enabled: Some(self.cfg.service_enabled),
+        }
+    }
+
+    async fn send_human_status<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
+        &self,
+        client: &mut T,
+        pico: &mut U,
+        phone_number: &String<30>,
+    ) {
+        let message = format_human_status(&self.build_status_update(EventType::Unspecified));
+        if !message.is_empty() {
+            send_sms(
                 client,
                 pico,
-                &self.cfg.phone_number,
-                &crate::poro::Source::SmsMachine,
-                status,
+                phone_number,
+                &truncate_to_heapless::<160>(message.as_str()),
             )
             .await;
         }
     }
 
-    async fn send_message<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
+    async fn send_proto_status<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
         &self,
         client: &mut T,
         pico: &mut U,
         phone_number: &String<30>,
-        receiver_type: &crate::poro::Source,
-        status: Option<crate::poro::Status>,
+        event_type: EventType,
     ) {
-        let car_location = match self.status.location.as_ref() {
-            Some(l) => Some(CarLocation {
-                position: Position {
-                    latitude: l.latitude,
-                    longitude: l.longitude,
-                },
-                accuracy: l.accuracy as f32,
-                battery: self.status.battery,
-                timestamp: l.unix_timestamp_millis,
-            }),
-            None => None,
+        let event = ProtectorEvent {
+            version: PROTOCOL_VERSION,
+            payload: Some(Payload::Status(self.build_status_update(event_type))),
         };
+        self.send_proto_event(client, pico, phone_number, &event)
+            .await;
+    }
 
-        let park_location = match self.status.park_location.as_ref() {
-            Some(l) => Some(ParkLocation {
-                position: Position {
-                    latitude: l.latitude,
-                    longitude: l.longitude,
-                },
-                accuracy: l.accuracy as f32,
-            }),
-            None => None,
-        };
-
-        let protector = Protector {
-            car_location: car_location,
-            park_location: park_location,
-            status: status,
-            service: Some(crate::poro::Service {
-                value: self.cfg.service_enabled,
-            }),
-        };
-
-        let message = match receiver_type {
-            crate::poro::Source::SmsHuman => {
-                let p = ProtectorHuman {};
-                p.dump(&protector)
-            }
-            crate::poro::Source::SmsMachine => {
-                let p = ProtectorMachine {};
-                let dumped = p.dump(&protector);
-                let mut tata_response = "$tATA/".to_string();
-                let _ = tata_response.push_str(dumped.as_str());
-                tata_response
-            }
-            _ => "".to_string(),
-        };
-
-        if message.len() > 0 {
-            if message.len() > 160 {
-                info!(
-                    "Service: truncating SMS message from {} to 160 bytes",
-                    message.len()
-                );
-            }
-            send_sms(
-                client,
-                pico,
-                &phone_number,
-                &truncate_to_heapless::<160>(message.as_str()),
-            )
-            .await
+    async fn send_proto_event<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
+        &self,
+        client: &mut T,
+        pico: &mut U,
+        phone_number: &String<30>,
+        event: &ProtectorEvent,
+    ) {
+        let message = encode_event(event);
+        if message.len() > 160 {
+            info!(
+                "Service: truncating SMS message from {} to 160 bytes",
+                message.len()
+            );
         }
+        send_sms(
+            client,
+            pico,
+            phone_number,
+            &truncate_to_heapless::<160>(message.as_str()),
+        )
+        .await;
     }
 
     fn save_location(&mut self, location: Location) {
@@ -1184,5 +1303,164 @@ mod tests {
         assert!(loc.accuracy > 2000.0);
         assert_eq!(loc.unix_timestamp_millis, 1_670_932_941_000);
         assert_eq!(store.saved_statuses.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_handle_proto_get_and_set_config() {
+        use crate::protocol::{TataCommand, encode_command};
+
+        let mut service = test_service();
+        let mut pico = PicoMock::default();
+        let mut store = StoreMock::default();
+
+        // get_config replies with public DeviceConfig (no password field).
+        let get_cmd = encode_command(&TataCommand {
+            version: PROTOCOL_VERSION,
+            password: "12345".to_string(),
+            action: Some(Action::GetConfig(true)),
+        });
+        let resp = cmgr_response("REC UNREAD", "+36301234567", &get_cmd);
+        let mut client = ClientMock::default();
+        client.results.push_back(Ok(resp.as_bytes()));
+        push_sms_ok(&mut client);
+        push_no_prune(&mut client);
+
+        service
+            .handle_sms(&mut client, &mut pico, &mut store, 1)
+            .await;
+        assert!(
+            client
+                .sent_commands
+                .iter()
+                .any(|c| c.starts_with("AT+CMGS="))
+        );
+
+        // set_config updates atomically and saves to store.
+        let set_cmd = encode_command(&TataCommand {
+            version: PROTOCOL_VERSION,
+            password: "12345".to_string(),
+            action: Some(Action::SetConfig(ConfigUpdate {
+                phone_number: Some("+36307654321".to_string()),
+                sms_password: Some("98765".to_string()),
+                apn: Some("internet".to_string()),
+                locator_poll_count: Some(15),
+                check_period_seconds: Some(300),
+                call_after_boot: Some(false),
+                debug_alerts: Some(false),
+                battery_alerts: Some(false),
+                detect_parking: Some(false),
+                keep_n_sms: Some(5),
+            })),
+        });
+        let resp = cmgr_response("REC UNREAD", "+36301234567", &set_cmd);
+        let mut client = ClientMock::default();
+        client.results.push_back(Ok(resp.as_bytes()));
+        push_sms_ok(&mut client);
+        push_no_prune(&mut client);
+
+        service
+            .handle_sms(&mut client, &mut pico, &mut store, 2)
+            .await;
+        assert_eq!(service.cfg.phone_number.as_str(), "+36307654321");
+        assert_eq!(service.cfg.sms_password.as_str(), "98765");
+        assert_eq!(service.cfg.apn.as_str(), "internet");
+        assert_eq!(service.cfg.locator_poll_count, 15);
+        assert_eq!(service.cfg.check_period_seconds, 300);
+        assert!(!service.cfg.call_after_boot);
+        assert!(!service.cfg.debug_alerts);
+        assert!(!service.cfg.battery_alerts);
+        assert!(!service.cfg.detect_parking);
+        assert_eq!(service.cfg.keep_n_sms, 5);
+        assert_eq!(store.saved_configs.len(), 1);
+
+        // Invalid set_config leaves configuration untouched and sends ConfigError reply.
+        let bad_cmd = encode_command(&TataCommand {
+            version: PROTOCOL_VERSION,
+            password: "98765".to_string(),
+            action: Some(Action::SetConfig(ConfigUpdate {
+                debug_alerts: Some(true),
+                locator_poll_count: Some(99),
+                ..Default::default()
+            })),
+        });
+        let resp = cmgr_response("REC UNREAD", "+36301234567", &bad_cmd);
+        let mut client = ClientMock::default();
+        client.results.push_back(Ok(resp.as_bytes()));
+        push_sms_ok(&mut client);
+        push_no_prune(&mut client);
+
+        service
+            .handle_sms(&mut client, &mut pico, &mut store, 3)
+            .await;
+        assert!(!service.cfg.debug_alerts);
+        assert_eq!(service.cfg.locator_poll_count, 15);
+        assert_eq!(store.saved_configs.len(), 1);
+        assert!(
+            client
+                .sent_commands
+                .iter()
+                .any(|c| c.starts_with("AT+CMGS="))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_handle_proto_park_and_service_reply_with_status() {
+        use crate::protocol::{TataCommand, encode_command};
+
+        let mut service = test_service();
+        service.status.location = Some(Location {
+            latitude: 47.0,
+            longitude: 19.0,
+            accuracy: 25.0,
+            unix_timestamp_millis: 1_767_300_000_000,
+        });
+        let mut pico = PicoMock::default();
+        let mut store = StoreMock::default();
+
+        let park_cmd = encode_command(&TataCommand {
+            version: PROTOCOL_VERSION,
+            password: "12345".to_string(),
+            action: Some(Action::SetPark(true)),
+        });
+        let resp = cmgr_response("REC UNREAD", "+36301234567", &park_cmd);
+        let mut client = ClientMock::default();
+        client.results.push_back(Ok(resp.as_bytes()));
+        push_sms_ok(&mut client);
+        push_no_prune(&mut client);
+
+        service
+            .handle_sms(&mut client, &mut pico, &mut store, 1)
+            .await;
+        assert!(service.status.park_location.is_some());
+        assert_eq!(store.saved_statuses.len(), 1);
+        assert!(
+            client
+                .sent_commands
+                .iter()
+                .any(|c| c.starts_with("AT+CMGS="))
+        );
+
+        let svc_cmd = encode_command(&TataCommand {
+            version: PROTOCOL_VERSION,
+            password: "12345".to_string(),
+            action: Some(Action::SetService(false)),
+        });
+        let resp = cmgr_response("REC UNREAD", "+36301234567", &svc_cmd);
+        let mut client = ClientMock::default();
+        client.results.push_back(Ok(resp.as_bytes()));
+        push_sms_ok(&mut client);
+        push_no_prune(&mut client);
+
+        service
+            .handle_sms(&mut client, &mut pico, &mut store, 2)
+            .await;
+        assert!(!service.cfg.service_enabled);
+        assert_eq!(store.saved_configs.len(), 1);
+        assert!(
+            client
+                .sent_commands
+                .iter()
+                .any(|c| c.starts_with("AT+CMGS="))
+        );
     }
 }
