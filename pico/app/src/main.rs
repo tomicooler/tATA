@@ -4,7 +4,6 @@
 use atat::asynch::Client;
 use atat::heapless::String;
 use atat::{AtatIngress, DefaultDigester, Ingress, ResponseSlot, UrcChannel};
-use core::ptr::addr_of_mut;
 use defmt::*;
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either, select};
@@ -32,7 +31,7 @@ extern crate alloc;
 static HEAP: Heap = Heap::empty();
 
 const INGRESS_BUF_SIZE: usize = 1024;
-const URC_CAPACITY: usize = 128;
+const URC_CAPACITY: usize = 16;
 const URC_SUBSCRIBERS: usize = 3;
 
 bind_interrupts!(struct Irqs {
@@ -47,8 +46,8 @@ async fn main(spawner: Spawner) {
     {
         use core::mem::MaybeUninit;
         const HEAP_SIZE: usize = 4096;
-        static mut HEAP_MEM: [MaybeUninit<u8>; HEAP_SIZE] = [MaybeUninit::uninit(); HEAP_SIZE];
-        unsafe { HEAP.init(addr_of_mut!(HEAP_MEM) as usize, HEAP_SIZE) }
+        static HEAP_MEM: StaticCell<[MaybeUninit<u8>; HEAP_SIZE]> = StaticCell::new();
+        unsafe { HEAP.init(HEAP_MEM.uninit().as_mut_ptr() as usize, HEAP_SIZE) }
     }
     let p = embassy_rp::init(Default::default());
 
@@ -137,7 +136,7 @@ async fn main(spawner: Spawner) {
             last_big_location_change: 0,
             location: None,
             park_location: None,
-            battery: 100.0f32,
+            battery: 1.0f32,
             last_battery_alert: 0,
         },
     };
@@ -164,11 +163,16 @@ async fn main(spawner: Spawner) {
                     convert_to_celsius(adc.read(&mut ts).await.unwrap())
                 );
 
-                service.refresh(&mut client, &mut pico).await;
+                if service.cfg.service_enabled {
+                    service.update_battery(&mut client, &mut pico).await;
+                    service.refresh(&mut client, &mut pico).await;
+                }
 
-                // every 10 minute, todo..
-                pico.rtc
-                    .schedule_alarm(DateTimeFilter::default().minute((dt.minute + 10) % 60));
+                let check_period_minutes =
+                    ((service.cfg.check_period_seconds + 59) / 60).clamp(1, 59) as u8;
+                pico.rtc.schedule_alarm(
+                    DateTimeFilter::default().minute((dt.minute + check_period_minutes) % 60),
+                );
                 pico.set_led_low();
             }
             // Unsolicited Message
