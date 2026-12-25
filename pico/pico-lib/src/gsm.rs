@@ -198,9 +198,8 @@ pub async fn get_gsm_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
     max_retries: u8,
     apn: &str,
 ) -> Option<location::Location> {
-    let mut loc: Option<location::Location> = None;
     let Ok(apn_64) = String::<64>::try_from(apn) else {
-        return loc;
+        return None;
     };
 
     if send_command_logged(
@@ -213,149 +212,107 @@ pub async fn get_gsm_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
     .await
     .is_err()
     {
-        return loc;
+        return None;
     }
 
-    // TODO defer { AttachState::Detach }; would be better
-    // TODO and_then(), or defer, all failures should stop
-    let detach = async |client: &mut T| -> () {
-        send_command_logged(
-            client,
-            &AtAttachGPRS {
-                state: AttachState::Detach,
-            },
-            "AtAttachGPRS OFF",
-        )
-        .await
-        .ok();
-    };
+    let mut bearer_opened = false;
+    let mut loc: Option<location::Location> = None;
 
     // Per SIM800 GSM Location App Note §3.1-3.2, AT+CLBS uses the AT+SAPBR bearer
     // (not the AT+CSTT / AT+CIICR / AT+CIFSR TCP/IP stack).
-    if send_command_logged(
-        client,
-        &AtSetBearerWrite {
-            cmd_type: CmdType::SetBearerParameters,
-            cid: 1,
-            con_param_tag: Some(String::<50>::try_from("Contype").unwrap()),
-            con_param_value: Some(String::<64>::try_from("GPRS").unwrap()),
-        },
-        "AtSetBearerWrite GPRS",
-    )
-    .await
-    .is_err()
-    {
-        detach(client).await;
-        return loc;
-    }
-
-    if send_command_logged(
-        client,
-        &AtSetBearerWrite {
-            cmd_type: CmdType::SetBearerParameters,
-            cid: 1,
-            con_param_tag: Some(String::<50>::try_from("APN").unwrap()),
-            con_param_value: Some(apn_64),
-        },
-        "AtSetBearerWrite APN",
-    )
-    .await
-    .is_err()
-    {
-        detach(client).await;
-        return loc;
-    }
-
-    if send_command_logged(
-        client,
-        &AtSetBearerWrite {
-            cmd_type: CmdType::OpenBearer,
-            cid: 1,
-            con_param_tag: None,
-            con_param_value: None,
-        },
-        "AtSetBearerWrite ACTIVATE",
-    )
-    .await
-    .is_err()
-    {
-        detach(client).await;
-        return loc;
-    }
-
-    let deactivate = async |client: &mut T| -> () {
+    let setup_ok = async {
         send_command_logged(
             client,
             &AtSetBearerWrite {
-                cmd_type: CmdType::CloseBearer,
+                cmd_type: CmdType::SetBearerParameters,
+                cid: 1,
+                con_param_tag: Some(String::<50>::try_from("Contype").unwrap()),
+                con_param_value: Some(String::<64>::try_from("GPRS").unwrap()),
+            },
+            "AtSetBearerWrite GPRS",
+        )
+        .await
+        .ok()?;
+
+        send_command_logged(
+            client,
+            &AtSetBearerWrite {
+                cmd_type: CmdType::SetBearerParameters,
+                cid: 1,
+                con_param_tag: Some(String::<50>::try_from("APN").unwrap()),
+                con_param_value: Some(apn_64),
+            },
+            "AtSetBearerWrite APN",
+        )
+        .await
+        .ok()?;
+
+        send_command_logged(
+            client,
+            &AtSetBearerWrite {
+                cmd_type: CmdType::OpenBearer,
                 cid: 1,
                 con_param_tag: None,
                 con_param_value: None,
             },
-            "AtSetBearerWrite DEACTIVATE",
+            "AtSetBearerWrite ACTIVATE",
         )
         .await
-        .ok();
-    };
+        .ok()?;
+        bearer_opened = true;
 
-    match send_command_logged(
-        client,
-        &AtQueryBearerWrite {
-            cmd_type: CmdType::QueryBearer,
-            cid: 1,
-        },
-        "AtQueryBearerWrite",
-    )
-    .await
-    {
-        Ok(v) if v.status == 1 => info!("   Bearer connected: {:?}", v),
-        Ok(v) => {
-            info!("   Bearer not connected: {:?}", v);
-            deactivate(client).await;
-            detach(client).await;
-            return loc;
-        }
-        Err(_) => {
-            deactivate(client).await;
-            detach(client).await;
-            return loc;
-        }
-    }
-
-    if send_command_logged(
-        client,
-        &AtBaseStationLocationConfWrite {
-            operate: Operate::Set,
-            para: Para::ServerAddress,
-            value: Some(String::<50>::try_from("lbs-simcom.com:3002").unwrap()),
-        },
-        "AtBaseStationLocationConfWrite",
-    )
-    .await
-    .is_err()
-    {
-        deactivate(client).await;
-        detach(client).await;
-        return loc;
-    }
-
-    for i in 0..max_retries {
-        pico.sleep(1000).await;
-        info!("GSM location attempt {}", i);
         match send_command_logged(
             client,
-            &AtBaseStationLocationWrite {
-                type_: LocationType::GetLongLatDateTime,
+            &AtQueryBearerWrite {
+                cmd_type: CmdType::QueryBearer,
                 cid: 1,
-                longitude: None,
-                latitude: None,
-                lon_type: None,
             },
-            "AtBaseStationLocationWrite",
+            "AtQueryBearerWrite",
         )
         .await
         {
-            Ok(resp) => {
+            Ok(v) if v.status == 1 => info!("   Bearer connected: {:?}", v),
+            Ok(v) => {
+                info!("   Bearer not connected: {:?}", v);
+                return None;
+            }
+            Err(_) => return None,
+        }
+
+        send_command_logged(
+            client,
+            &AtBaseStationLocationConfWrite {
+                operate: Operate::Set,
+                para: Para::ServerAddress,
+                value: Some(String::<50>::try_from("lbs-simcom.com:3002").unwrap()),
+            },
+            "AtBaseStationLocationConfWrite",
+        )
+        .await
+        .ok()?;
+
+        Some(())
+    }
+    .await
+    .is_some();
+
+    if setup_ok {
+        for i in 0..max_retries {
+            pico.sleep(1000).await;
+            info!("GSM location attempt {}", i);
+            if let Ok(resp) = send_command_logged(
+                client,
+                &AtBaseStationLocationWrite {
+                    type_: LocationType::GetLongLatDateTime,
+                    cid: 1,
+                    longitude: None,
+                    latitude: None,
+                    lon_type: None,
+                },
+                "AtBaseStationLocationWrite",
+            )
+            .await
+            {
                 if resp.location_code != LocationCode::Success {
                     continue;
                 }
@@ -411,13 +368,34 @@ pub async fn get_gsm_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
                 });
                 break;
             }
-            Err(_) => (),
         }
     }
 
-    deactivate(client).await;
-    detach(client).await;
-    return loc;
+    if bearer_opened {
+        send_command_logged(
+            client,
+            &AtSetBearerWrite {
+                cmd_type: CmdType::CloseBearer,
+                cid: 1,
+                con_param_tag: None,
+                con_param_value: None,
+            },
+            "AtSetBearerWrite DEACTIVATE",
+        )
+        .await
+        .ok();
+    }
+    send_command_logged(
+        client,
+        &AtAttachGPRS {
+            state: AttachState::Detach,
+        },
+        "AtAttachGPRS OFF",
+    )
+    .await
+    .ok();
+
+    loc
 }
 
 #[cfg(test)]
@@ -647,5 +625,25 @@ mod tests {
         assert_eq!(1000, *pico.sleep_calls.get(2).unwrap());
     }
 
-    // TODO test error handling
+    #[tokio::test]
+    async fn test_get_gsm_location_bearer_not_connected_cleans_up() {
+        let mut client = crate::at::tests::ClientMock::default();
+        client.results.push_back(Ok(b"")); // AT+CGATT=1
+        client.results.push_back(Ok(b"")); // AT+SAPBR Contype
+        client.results.push_back(Ok(b"")); // AT+SAPBR APN
+        client.results.push_back(Ok(b"")); // AT+SAPBR open
+        client.results.push_back(Ok(b"+SAPBR: 1,3,\"0.0.0.0\"")); // closed
+        client.results.push_back(Ok(b"")); // AT+SAPBR close
+        client.results.push_back(Ok(b"")); // AT+CGATT=0
+        let mut pico = crate::at::tests::PicoMock::default();
+
+        assert!(
+            get_gsm_location(&mut client, &mut pico, 3, "online")
+                .await
+                .is_none()
+        );
+        assert_eq!(client.sent_commands.len(), 7);
+        assert_eq!(client.sent_commands[5], "AT+SAPBR=0,1\r");
+        assert_eq!(client.sent_commands[6], "AT+CGATT=0\r");
+    }
 }

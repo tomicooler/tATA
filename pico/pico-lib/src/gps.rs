@@ -38,7 +38,7 @@ pub enum PowerMode {
 // 2.3 AT+CGNSINF GNSS navigation information parsed from NMEA sentences
 // AT+CGNSINF=[<mode>]
 #[derive(Clone, Debug, Format, AtatCmd)]
-#[at_cmd("+CGNSINF", GnssNavigationInformationResponse, parse = parse_gnss_navigation_information)] // TODO: this should not need custom parsing
+#[at_cmd("+CGNSINF", GnssNavigationInformationResponse, parse = parse_gnss_navigation_information)]
 pub struct AtGnssNavigationInformationExecute;
 
 // +CGNSINF: <GNSS run status>,<Fix status>,<UTC date & Time>,<Latitude>,<Longitude>,<MSL Altitude>,<Speed Over Ground>,<Course Over Ground>,<Fix Mode>,<Reserved1>,<HDOP>,<PDOP>,<VDOP>,<Reserved2>,<G NSS Satellites in View>,<GNSS Satellites Used>,<GLONASS Satellites Used>,<Reserved3>,<C/N0 max>,<HPA>,<VPA>
@@ -299,46 +299,33 @@ pub async fn get_gps_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
     .await
     .ok();
 
-    // TODO defer { AtGnssPowerControlWrite::TurnOff }; would be better
-
+    let mut result = None;
     for i in 0..max_retries {
         pico.sleep(1000).await;
         info!("GPS attempt {}", i);
-        match send_command_logged(
+        if let Ok(resp) = send_command_logged(
             client,
             &AtGnssNavigationInformationExecute,
             "AtGnssNavigationInformationExecute",
         )
         .await
         {
-            Ok(resp) => {
-                if resp.fix_status != Some(FixStatus::FixedPosition)
-                    || resp.utc_date_time.is_none()
-                    || resp.latitude.is_none()
-                    || resp.longitude.is_none()
-                {
-                    continue;
-                }
-
-                send_command_logged(
-                    client,
-                    &AtGnssPowerControlWrite {
-                        mode: PowerMode::TurnOff,
-                    },
-                    "AtGnssPowerControlWrite OFF",
-                )
-                .await
-                .ok();
-
-                let pdop = resp.pdop.unwrap_or(10.0);
-                return Some(location::Location {
-                    latitude: resp.latitude.unwrap(),
-                    longitude: resp.longitude.unwrap(),
-                    accuracy: utils::estimate_gps_accuracy(pdop),
-                    unix_timestamp_millis: get_unix_timestamp_millis(resp.utc_date_time.unwrap()),
-                });
+            if resp.fix_status != Some(FixStatus::FixedPosition)
+                || resp.utc_date_time.is_none()
+                || resp.latitude.is_none()
+                || resp.longitude.is_none()
+            {
+                continue;
             }
-            Err(_) => (),
+
+            let pdop = resp.pdop.unwrap_or(10.0);
+            result = Some(location::Location {
+                latitude: resp.latitude.unwrap(),
+                longitude: resp.longitude.unwrap(),
+                accuracy: utils::estimate_gps_accuracy(pdop),
+                unix_timestamp_millis: get_unix_timestamp_millis(resp.utc_date_time.unwrap()),
+            });
+            break;
         }
     }
 
@@ -352,7 +339,7 @@ pub async fn get_gps_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
     .await
     .ok();
 
-    return None;
+    result
 }
 
 pub async fn get_gps_unix_timestamp_millis<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
@@ -370,39 +357,27 @@ pub async fn get_gps_unix_timestamp_millis<T: atat::asynch::AtatClient, U: crate
     .await
     .ok();
 
-    // TODO defer { AtGnssPowerControlWrite::TurnOff }; would be better
-
+    let mut result = -1;
     for i in 0..max_retries {
         pico.sleep(1000).await;
         info!("GPS attempt {}", i);
-        match send_command_logged(
+        if let Ok(resp) = send_command_logged(
             client,
             &AtGnssNavigationInformationExecute,
             "AtGnssNavigationInformationExecute",
         )
         .await
         {
-            Ok(resp) => {
-                if resp.utc_date_time.is_none() {
-                    continue;
-                }
+            let Some(utc_date_time) = resp.utc_date_time else {
+                continue;
+            };
 
-                let now = get_unix_timestamp_millis(resp.utc_date_time.unwrap());
-                if now > 1767247200000 {
-                    // 2026.01.01 06:00
-                    send_command_logged(
-                        client,
-                        &AtGnssPowerControlWrite {
-                            mode: PowerMode::TurnOff,
-                        },
-                        "AtGnssPowerControlWrite OFF",
-                    )
-                    .await
-                    .ok();
-                    return now;
-                }
+            let now = get_unix_timestamp_millis(utc_date_time);
+            if now > 1_767_247_200_000 {
+                // 2026-01-01 06:00 UTC
+                result = now;
+                break;
             }
-            Err(_) => (),
         }
     }
 
@@ -416,7 +391,7 @@ pub async fn get_gps_unix_timestamp_millis<T: atat::asynch::AtatClient, U: crate
     .await
     .ok();
 
-    return -1;
+    result
 }
 
 fn get_unix_timestamp_millis(utc_date_time: Bytes<18>) -> i64 {
@@ -578,5 +553,20 @@ mod tests {
         assert_eq!(1000, *pico.sleep_calls.get(2).unwrap());
     }
 
-    // TODO test error handling
+    #[tokio::test]
+    async fn test_get_gps_location_no_fix_powers_off() {
+        let mut client = crate::at::tests::ClientMock::default();
+        client.results.push_back(Ok(b"")); // Turn On
+        client
+            .results
+            .push_back(Ok(b"+CGNSINF: 1,0,,,,,,,,,,,,,,,,,,,")); // no fix
+        client.results.push_back(Err(atat::InternalError::Timeout)); // timeout
+        client.results.push_back(Ok(b"")); // Turn Off
+        let mut pico = crate::at::tests::PicoMock::default();
+
+        assert!(get_gps_location(&mut client, &mut pico, 2).await.is_none());
+        assert_eq!(client.sent_commands.len(), 4);
+        assert_eq!(client.sent_commands[0], "AT+CGNSPWR=1\r");
+        assert_eq!(client.sent_commands[3], "AT+CGNSPWR=0\r");
+    }
 }
