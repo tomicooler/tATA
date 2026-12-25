@@ -114,7 +114,6 @@ All operational commands use the format `<prefix>/<command>/<password>`:
 
 ## Known Limitations
 
-- `keep_n_sms` is configurable and persisted, but automatic pruning of old SMS messages on the SIM is not yet implemented.
 - GSM fallback (`AT+CIFSR` in `pico/pico-lib/src/gsm.rs`) still has a timeout note to verify on hardware.
 - Active calls (`call_number`) currently block the main event loop for 5 minutes while keeping the call open (the UART ingress task keeps buffering URCs).
 - The legacy Android app (`app/`) is unmaintained and kept as the wire-protocol reference.

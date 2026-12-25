@@ -191,6 +191,7 @@ impl Service {
         call::init(client, pico).await;
         info!("Service: init sms");
         sms::init(client, pico).await;
+        sms::prune_old_sms(client, pico, self.cfg.keep_n_sms).await;
         info!("Service: init rtc time");
         let now = gps::get_gps_unix_timestamp_millis(client, pico, 30).await;
         if now > 0 {
@@ -228,6 +229,17 @@ impl Service {
     }
 
     pub async fn handle_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW, S: Store>(
+        &mut self,
+        client: &mut T,
+        pico: &mut U,
+        store: &mut S,
+        index: u32,
+    ) {
+        self.handle_sms_inner(client, pico, store, index).await;
+        sms::prune_old_sms(client, pico, self.cfg.keep_n_sms).await;
+    }
+
+    async fn handle_sms_inner<T: atat::asynch::AtatClient, U: crate::at::PicoHW, S: Store>(
         &mut self,
         client: &mut T,
         pico: &mut U,
@@ -734,6 +746,12 @@ mod tests {
         client.results.push_back(Ok(b"+CMGS: 1"));
     }
 
+    fn push_no_prune(client: &mut ClientMock<'_>) {
+        client
+            .results
+            .push_back(Ok(b"+CPMS: \"SM\",1,20,\"SM\",1,20,\"SM\",1,20\r\n"));
+    }
+
     #[tokio::test]
     async fn test_handle_incoming_call_paired_answers() {
         let mut service = test_service();
@@ -817,11 +835,12 @@ mod tests {
             let resp = cmgr_response("REC UNREAD", "+36301234567", body);
             let mut client = ClientMock::default();
             client.results.push_back(Ok(resp.as_bytes()));
+            push_no_prune(&mut client);
             service
                 .handle_sms(&mut client, &mut pico, &mut store, 1)
                 .await;
             assert!(service.cfg.service_enabled);
-            assert_eq!(client.sent_commands.len(), 1);
+            assert_eq!(client.sent_commands.len(), 2);
         }
         assert!(store.saved_configs.is_empty());
     }
@@ -835,6 +854,7 @@ mod tests {
         let resp = cmgr_response("REC UNREAD", long_sender, "$tATA/service off/12345");
         let mut client = ClientMock::default();
         client.results.push_back(Ok(resp.as_bytes()));
+        push_no_prune(&mut client);
 
         service
             .handle_sms(&mut client, &mut pico, &mut store, 1)
@@ -857,6 +877,7 @@ mod tests {
         let off_resp = cmgr_response("REC UNREAD", "+36301234567", "$tATA/service off/12345");
         let mut client = ClientMock::default();
         client.results.push_back(Ok(off_resp.as_bytes()));
+        push_no_prune(&mut client);
         service
             .handle_sms(&mut client, &mut pico, &mut store, 1)
             .await;
@@ -866,6 +887,7 @@ mod tests {
         let park_on = cmgr_response("REC UNREAD", "+36301234567", "$tATA/park on/12345");
         let mut client = ClientMock::default();
         client.results.push_back(Ok(park_on.as_bytes()));
+        push_no_prune(&mut client);
         service
             .handle_sms(&mut client, &mut pico, &mut store, 2)
             .await;
@@ -876,6 +898,7 @@ mod tests {
         let park_off = cmgr_response("REC UNREAD", "+36301234567", "$tATA/park off/12345");
         let mut client = ClientMock::default();
         client.results.push_back(Ok(park_off.as_bytes()));
+        push_no_prune(&mut client);
         service
             .handle_sms(&mut client, &mut pico, &mut store, 3)
             .await;
@@ -895,6 +918,7 @@ mod tests {
         let mut client = ClientMock::default();
         client.results.push_back(Ok(resp.as_bytes()));
         push_sms_ok(&mut client);
+        push_no_prune(&mut client);
 
         service
             .handle_sms(&mut client, &mut pico, &mut store, 1)
@@ -923,11 +947,12 @@ mod tests {
         let bad = cmgr_response("REC UNREAD", "+36301234567", "$tATA/config/12345/dbg:on/");
         let mut client = ClientMock::default();
         client.results.push_back(Ok(bad.as_bytes()));
+        push_no_prune(&mut client);
         service
             .handle_sms(&mut client, &mut pico, &mut store, 2)
             .await;
         assert!(!service.cfg.debug_alerts);
-        assert_eq!(client.sent_commands.len(), 1);
+        assert_eq!(client.sent_commands.len(), 2);
     }
 
     #[tokio::test]
@@ -948,6 +973,7 @@ mod tests {
             let mut client = ClientMock::default();
             client.results.push_back(Ok(resp.as_bytes()));
             push_sms_ok(&mut client);
+            push_no_prune(&mut client);
             service
                 .handle_sms(&mut client, &mut pico, &mut store, 1)
                 .await;
