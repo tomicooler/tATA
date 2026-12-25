@@ -351,8 +351,7 @@ mod tests {
                 .unwrap()
         );
 
-        // TODO:
-        // +CLIP: \"+36301234567\",1,0,\"\",0
+        // Known non-standard variant seen in some logs: +CLIP: "+36301234567",1,0,"",0
     }
 
     #[tokio::test]

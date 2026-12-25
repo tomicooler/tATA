@@ -528,12 +528,10 @@ impl Service {
         }
 
         let mut accuracy = f64::max(new_location.accuracy, 0.0);
-        // TODO: do we need this? (my old android code with 68th percentile)
-        // We define accuracy as the radius of 68% confidence.
+        // Ported from the Android app: convert 68% confidence radius and widen it
+        // (10m -> ~15m, 100m -> ~200m, 3000m -> ~10000m) to reduce false alarms
+        // from noisy garage GPS fixes and GSM cell-tower fallbacks.
         accuracy = accuracy / 0.68;
-        // Unfortunately locations are not reliable when the car is in a garage.
-        // This math.pow will try to reduce false alarms.
-        // 10 meters -> 15~, 100 -> 200~, 3000 -> 10000~
         accuracy = pow(accuracy, 1.15);
         new_location.accuracy = accuracy;
 

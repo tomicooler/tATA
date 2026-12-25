@@ -10,7 +10,6 @@ pub struct Location {
     pub unix_timestamp_millis: i64,
 }
 
-// TODO how to abstract this in rust, a Locator trait Vec<dyn Locator>
 pub async fn get_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
     client: &mut T,
     pico: &mut U,
