@@ -42,7 +42,6 @@ pub struct AtSMSData {
 impl<'a> AtatCmd for AtSMSData {
     type Response = SMSDataResponse;
 
-    const MAX_LEN: usize = 160;
     const MAX_TIMEOUT_MS: u32 = 60000;
 
     fn write(&self, buf: &mut [u8]) -> usize {

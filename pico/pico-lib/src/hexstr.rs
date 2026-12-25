@@ -1,6 +1,5 @@
 use alloc::{fmt, format, vec::Vec};
 use atat::{
-    AtatLen,
     heapless::String,
     serde_at::serde::{self, Deserialize, Serialize, de::Visitor},
 };
@@ -150,10 +149,6 @@ impl<const N: usize> Serialize for UCS2HexString<N> {
 
         return serializer.serialize_str(v.as_str());
     }
-}
-
-impl<const N: usize> AtatLen for UCS2HexString<N> {
-    const LEN: usize = N * 2;
 }
 
 #[cfg(test)]

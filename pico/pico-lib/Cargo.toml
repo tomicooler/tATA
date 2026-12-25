@@ -5,11 +5,11 @@ edition = "2024"
 
 [dependencies]
 machine-derive = { version = "0.1.0", path = "../machine-derive" }
-embedded-alloc = "0.6.0"
-libm = "0.2.11"
-fasttime = { version = "0.1", default-features = false }
-atat = { version = "0.24.1", features = ["defmt", "heapless"] }
-defmt = "1.0.1"
+libm = "0.2.16"
+fasttime = { version = "0.3", default-features = false }
+atat = { version = "0.25.0", features = ["defmt", "heapless"] }
+defmt = "1.2.0"
 
 [dev-dependencies]
+embedded-io-async = "0.7.0"
 tokio = { version = "1", features = ["full"] }

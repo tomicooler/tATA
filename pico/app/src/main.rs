@@ -56,7 +56,7 @@ async fn main(spawner: Spawner) {
     info!("STARTED");
 
     let watchdog = Watchdog::new(p.WATCHDOG);
-    spawner.spawn(watchdog_task(watchdog)).unwrap();
+    spawner.spawn(watchdog_task(watchdog).unwrap());
 
     let mut pico = Pico {
         led: Output::new(p.PIN_25, Level::Low),
@@ -116,7 +116,7 @@ async fn main(spawner: Spawner) {
         atat::Config::default(),
     );
 
-    spawner.spawn(ingress_task(ingress, reader)).unwrap();
+    spawner.spawn(ingress_task(ingress, reader).unwrap());
 
     let mut sub = URC_CHANNEL.subscribe().unwrap();
 
@@ -229,11 +229,12 @@ async fn ingress_task(
 #[embassy_executor::task]
 async fn watchdog_task(mut watchdog: Watchdog) -> ! {
     info!("WATCHDOG TASK SPAWNED");
-    watchdog.start(Duration::from_millis(6000));
+    const WATCHDOG_TIMEOUT: Duration = Duration::from_millis(6000);
+    watchdog.start(WATCHDOG_TIMEOUT);
     loop {
         Timer::after_millis(2000).await;
         debug!("    WATCHDOG FEED");
-        watchdog.feed();
+        watchdog.feed(WATCHDOG_TIMEOUT);
     }
 }
 
@@ -325,112 +326,12 @@ impl at::PicoHW for Pico<'_> {
 
     fn rtc_now_millis(&mut self) -> i64 {
         let dt = self.rtc.now().unwrap();
-        let now = fasttime::DateTime {
-            date: fasttime::Date {
-                year: dt.year as i32,
-                month: dt.month,
-                day: dt.day,
-            },
-            time: fasttime::Time {
-                hour: dt.hour,
-                minute: dt.minute,
-                second: dt.second,
-                nanosecond: 0,
-            },
-        };
-        return (now.unix_timestamp_nanos() / 1_000_000) as i64;
+        dt.timestamp_millis().unwrap() as i64
     }
 
     fn set_rtc_time(&mut self, millis: i64) {
         self.rtc
-            .set_datetime(millis_to_datetime(millis as u64).unwrap())
+            .set_datetime(DateTime::from_timestamp_millis(millis as u64).unwrap())
             .unwrap();
     }
-}
-
-// NOTE: This is copied from https://github.com/embassy-rs/embassy/blob/main/embassy-rp/src/datetime/epoch.rs
-// TODO: update embassy-rp 0.9 -> 0.10
-const EPOCH_YEAR: u16 = 1970;
-const DAYS_IN_MONTH: [u8; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-const MS_PER_SECOND: u64 = 1000;
-const MS_PER_MINUTE: u64 = 60 * MS_PER_SECOND;
-const MS_PER_HOUR: u64 = 60 * MS_PER_MINUTE;
-const MS_PER_DAY: u64 = 24 * MS_PER_HOUR;
-const EPOCH_DAY_OF_WEEK: u8 = 4; // Thursday
-
-const fn is_leap_year(year: u16) -> bool {
-    (year % 4 == 0) && ((year % 100 != 0) || (year % 400 == 0))
-}
-
-fn days_in_month(year: u16, month: u8) -> u8 {
-    if month == 2 && is_leap_year(year) {
-        29
-    } else {
-        DAYS_IN_MONTH[(month - 1) as usize]
-    }
-}
-
-fn day_of_week_from_days(days_since_epoch: u32) -> u8 {
-    ((days_since_epoch + EPOCH_DAY_OF_WEEK as u32) % 7) as u8
-}
-
-fn millis_to_datetime(millis: u64) -> Result<DateTime, &'static str> {
-    // Use u64 for initial division, then cast to u32 for subsequent calculations
-    // Max total_days for year 4095 is ~776,000, fits in u32
-    let total_days = (millis / MS_PER_DAY) as u32;
-    // remaining_ms is at most MS_PER_DAY - 1 = 86,399,999, fits in u32
-    let remaining_ms = (millis % MS_PER_DAY) as u32;
-
-    let hour = (remaining_ms / MS_PER_HOUR as u32) as u8;
-    let remaining_ms = remaining_ms % MS_PER_HOUR as u32;
-    let minute = (remaining_ms / MS_PER_MINUTE as u32) as u8;
-    let second = ((remaining_ms % MS_PER_MINUTE as u32) / MS_PER_SECOND as u32) as u8;
-
-    let day_of_week = match day_of_week_from_days(total_days) {
-        0 => DayOfWeek::Sunday,
-        1 => DayOfWeek::Monday,
-        2 => DayOfWeek::Tuesday,
-        3 => DayOfWeek::Wednesday,
-        4 => DayOfWeek::Thursday,
-        5 => DayOfWeek::Friday,
-        6 => DayOfWeek::Saturday,
-        _ => defmt::panic!(),
-    };
-
-    let mut year = EPOCH_YEAR;
-    let mut days_remaining = total_days;
-
-    loop {
-        let days_in_year: u32 = if is_leap_year(year) { 366 } else { 365 };
-        if days_remaining < days_in_year {
-            break;
-        }
-        days_remaining -= days_in_year;
-        year += 1;
-
-        if year > 4095 {
-            return Err("InvalidTimestamp");
-        }
-    }
-
-    let mut month = 1u8;
-    while month <= 12 {
-        let days_in_this_month = days_in_month(year, month) as u32;
-        if days_remaining < days_in_this_month {
-            break;
-        }
-        days_remaining -= days_in_this_month;
-        month += 1;
-    }
-    let day = (days_remaining + 1) as u8;
-
-    Ok(DateTime {
-        year,
-        month,
-        day,
-        day_of_week,
-        hour,
-        minute,
-        second,
-    })
 }
