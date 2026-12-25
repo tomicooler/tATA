@@ -213,12 +213,11 @@ pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
     .ok();
 }
 
-pub async fn call_number<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
+pub async fn dial_number<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
     client: &mut T,
-    pico: &mut U,
+    _pico: &mut U,
     number: &String<30>,
-    duration_millis: u64,
-) {
+) -> Result<(), atat::Error> {
     send_command_logged(
         client,
         &AtDialNumber {
@@ -227,16 +226,32 @@ pub async fn call_number<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
         "AtDialNumber",
     )
     .await
-    .ok();
+    .map(|_| ())
+}
+
+pub async fn hangup<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
+    client: &mut T,
+    _pico: &mut U,
+) -> Result<(), atat::Error> {
+    send_command_logged(client, &AtHangup, "AtHangup")
+        .await
+        .map(|_| ())
+}
+
+pub async fn call_number<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
+    client: &mut T,
+    pico: &mut U,
+    number: &String<30>,
+    duration_millis: u64,
+) {
+    dial_number(client, pico, number).await.ok();
 
     {
         info!("Sleeping {} ms", duration_millis);
         pico.sleep(duration_millis).await;
     }
 
-    send_command_logged(client, &AtHangup, "AtHangup")
-        .await
-        .ok();
+    hangup(client, pico).await.ok();
 }
 
 pub async fn answer_incoming_call<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(

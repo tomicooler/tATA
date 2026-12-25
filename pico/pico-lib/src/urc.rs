@@ -26,6 +26,14 @@ pub enum Urc {
     EnterPinReadResponse(EnterPinReadResponse),
     #[at_urc("RING")]
     Ring,
+    #[at_urc("NO CARRIER")]
+    NoCarrier,
+    #[at_urc("BUSY")]
+    Busy,
+    #[at_urc("NO ANSWER")]
+    NoAnswer,
+    #[at_urc("NO DIALTONE")]
+    NoDialtone,
     #[at_urc("NORMAL POWER DOWN")]
     NormalPowerDown,
     #[at_urc("UNDER-VOLTAGE POWER DOWN")]

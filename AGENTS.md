@@ -87,7 +87,7 @@ probe-rs attach --chip RP2040 pico/target/thumbv6m-none-eabi/debug/tATA-pico
 - Pins: LED `PIN_25`, SIM868 PWRKEY `PIN_14`, UART0 TX `PIN_0` / RX `PIN_1`, ADC `PIN_26` + internal temp sensor.
 - Watchdog: 6000 ms timeout, fed every 2000 ms by `watchdog_task`.
 - Persistent storage: last 64 KiB of flash (`STORAGE` `0x101F0000..0x10200000` in `pico/app/memory.x`) via `FlashStore` / `sequential-storage` (`MapStorage`, `postcard` versioned records for `Configuration` and `DeviceStatus`). Default config values (`+36301234567`, `12345`, `online`) are written on blank flash and configurable at runtime via `$tATA/config/<password>/...`.
-- Remaining minor gaps: `AT+CIFSR` in `gsm.rs` has a timeout debug note; `call_number` blocks the main loop for 5 minutes during a call.
+- Remaining minor gaps: `AT+CIFSR` in `gsm.rs` has a timeout debug note to verify on hardware.
 
 ## Secrets & Safety
 - Never commit real phone numbers, SIM PINs, APNs with credentials, `google-services.json`, `api_keys.xml`, or `phonenum.h` (`.gitignore` already ignores `phonenum.h`).

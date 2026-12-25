@@ -7,7 +7,7 @@ use defmt::info;
 use libm::pow;
 use serde::{Deserialize, Serialize};
 
-use crate::call::call_number;
+use crate::call::{dial_number, hangup};
 use crate::location::Location;
 use crate::poro::{
     CarLocation, ParkLocation, Position, Protector, ProtectorHuman, ProtectorMachine, ReceiverInfo,
@@ -65,6 +65,38 @@ pub struct DeviceStatus {
 pub struct Service {
     pub cfg: Configuration,
     pub status: DeviceStatus,
+    pub active_call_deadline_ms: Option<i64>,
+}
+
+impl Service {
+    pub fn new(cfg: Configuration, status: DeviceStatus) -> Self {
+        Self {
+            cfg,
+            status,
+            active_call_deadline_ms: None,
+        }
+    }
+
+    pub fn active_call_deadline_ms(&self) -> Option<i64> {
+        self.active_call_deadline_ms
+    }
+
+    pub fn handle_call_ended(&mut self) {
+        if self.active_call_deadline_ms.take().is_some() {
+            info!("Service: active call ended");
+        }
+    }
+
+    pub async fn handle_call_timeout<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
+        &mut self,
+        client: &mut T,
+        pico: &mut U,
+    ) {
+        if self.active_call_deadline_ms.take().is_some() {
+            info!("Service: active call timed out, hanging up");
+            hangup(client, pico).await.ok();
+        }
+    }
 }
 
 fn on_off(value: bool) -> &'static str {
@@ -223,6 +255,8 @@ impl Service {
         if &self.cfg.phone_number == phone_number {
             pico.sleep(2000).await;
             call::answer_incoming_call(client, pico).await;
+            self.active_call_deadline_ms =
+                Some(pico.rtc_now_millis() + FIVE_MINUTES_IN_MILLIS as i64);
         } else {
             call::hangup_incoming_call(client, pico).await;
         }
@@ -354,7 +388,7 @@ impl Service {
                     }
 
                     if w.call.is_some_and(|c| c.value) {
-                        call_number(client, pico, &phone_number, FIVE_MINUTES_IN_MILLIS).await;
+                        self.start_call(client, pico, &phone_number).await;
                     }
                 }
             }
@@ -465,7 +499,7 @@ impl Service {
     ) {
         info!("Service: trying to update location");
 
-        let new_location = if self.cfg.apn.is_empty() {
+        let new_location = if self.cfg.apn.is_empty() || self.active_call_deadline_ms.is_some() {
             gps::get_gps_location(client, pico, self.cfg.locator_poll_count).await
         } else {
             location::get_location(
@@ -482,10 +516,15 @@ impl Service {
 
         info!("Location received {}", new_location);
 
+        let old_now = pico.rtc_now_millis();
         if new_location.unix_timestamp_millis > 0
-            && (new_location.unix_timestamp_millis - pico.rtc_now_millis()).abs() > 60_000
+            && (new_location.unix_timestamp_millis - old_now).abs() > 60_000
         {
+            let delta = new_location.unix_timestamp_millis - old_now;
             pico.set_rtc_time(new_location.unix_timestamp_millis);
+            if let Some(deadline) = self.active_call_deadline_ms.as_mut() {
+                *deadline += delta;
+            }
         }
 
         let mut accuracy = f64::max(new_location.accuracy, 0.0);
@@ -578,14 +617,27 @@ impl Service {
         store.save_status(&self.status).await;
     }
 
+    async fn start_call<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
+        &mut self,
+        client: &mut T,
+        pico: &mut U,
+        phone_number: &String<30>,
+    ) {
+        if dial_number(client, pico, phone_number).await.is_ok() {
+            self.active_call_deadline_ms =
+                Some(pico.rtc_now_millis() + FIVE_MINUTES_IN_MILLIS as i64);
+        }
+    }
+
     async fn call_paired_phone<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
-        &self,
+        &mut self,
         client: &mut T,
         pico: &mut U,
     ) {
         info!("Service: call paired phone='{}'", &self.cfg.phone_number);
         if !self.cfg.phone_number.is_empty() {
-            call_number(client, pico, &self.cfg.phone_number, FIVE_MINUTES_IN_MILLIS).await;
+            let phone_number = self.cfg.phone_number.clone();
+            self.start_call(client, pico, &phone_number).await;
         }
     }
 
@@ -711,8 +763,8 @@ mod tests {
     use crate::store::tests::StoreMock;
 
     fn test_service() -> Service {
-        Service {
-            cfg: Configuration {
+        Service::new(
+            Configuration {
                 phone_number: String::try_from("+36301234567").unwrap(),
                 sms_password: String::try_from("12345").unwrap(),
                 apn: String::new(),
@@ -725,14 +777,14 @@ mod tests {
                 detect_parking: true,
                 keep_n_sms: 20,
             },
-            status: DeviceStatus {
+            DeviceStatus {
                 last_big_location_change: 0,
                 location: None,
                 park_location: None,
                 battery: 1.0,
                 last_battery_alert: 0,
             },
-        }
+        )
     }
 
     fn cmgr_response(stat: &str, sender: &str, message: &str) -> alloc::string::String {
@@ -1025,7 +1077,7 @@ mod tests {
                 .any(|c| c.starts_with("AT+CMGS="))
         );
 
-        // 3. Large move -> sends theft debug SMS, clears park location, calls paired phone
+        // 3. Large move -> sends theft debug SMS, clears park location, starts non-blocking call
         let fix3 = b"+CGNSINF: 1,1,20260101124000.000,47.050000,19.050000,100.0,50.0,0.0,1,,1.0,2.0,1.0,,8,6,2,,40,5.0,5.0\r\n";
         let mut client = ClientMock::default();
         client.results.push_back(Ok(b""));
@@ -1033,12 +1085,12 @@ mod tests {
         client.results.push_back(Ok(b""));
         push_sms_ok(&mut client);
         client.results.push_back(Ok(b"")); // ATD
-        client.results.push_back(Ok(b"")); // AT+CHUP;
         service.refresh(&mut client, &mut pico, &mut store).await;
 
         assert!(service.status.park_location.is_none());
         assert_eq!(store.saved_statuses.len(), 3);
         assert_eq!(service.status.last_big_location_change, 1_767_271_200_000);
+        assert!(service.active_call_deadline_ms().is_some());
         assert!(
             client
                 .sent_commands
@@ -1051,7 +1103,50 @@ mod tests {
                 .iter()
                 .any(|c| c.starts_with("ATD+36301234567"))
         );
-        assert!(client.sent_commands.iter().any(|c| c == "AT+CHUP;\r"));
+        assert!(!client.sent_commands.iter().any(|c| c == "AT+CHUP;\r"));
+
+        // Timeout hangs up and clears active call state.
+        let mut client = ClientMock::default();
+        client.results.push_back(Ok(b"")); // AT+CHUP;
+        service.handle_call_timeout(&mut client, &mut pico).await;
+        assert!(service.active_call_deadline_ms().is_none());
+        assert_eq!(client.sent_commands.len(), 1);
+        assert_eq!(client.sent_commands[0], "AT+CHUP;\r");
+    }
+
+    #[tokio::test]
+    async fn test_handle_call_ended_clears_deadline_and_skips_gsm_during_call() {
+        let mut service = test_service();
+        service.cfg.apn = String::try_from("online").unwrap();
+        let mut pico = PicoMock {
+            uptime_millis: 1_767_271_200_000,
+            ..Default::default()
+        };
+        let mut store = StoreMock::default();
+        let mut client = ClientMock::default();
+        client.results.push_back(Ok(b"")); // ATD
+        service.call_paired_phone(&mut client, &mut pico).await;
+        assert_eq!(
+            service.active_call_deadline_ms(),
+            Some(1_767_271_200_000 + FIVE_MINUTES_IN_MILLIS as i64)
+        );
+
+        // During an active call, refresh uses GPS only (skips GSM GPRS fallback).
+        let mut client = ClientMock::default();
+        client.results.push_back(Ok(b"")); // AT+CGNSPWR=1
+        client
+            .results
+            .push_back(Ok(b"+CGNSINF: 1,0,,,,,,,,,,,,,,,,,,,")); // no fix
+        client.results.push_back(Ok(b"")); // AT+CGNSPWR=0
+        service.refresh(&mut client, &mut pico, &mut store).await;
+        assert!(!client.sent_commands.iter().any(|c| c.contains("CGATT")));
+
+        // Remote hangup URC clears deadline without sending AT+CHUP;.
+        service.handle_call_ended();
+        assert!(service.active_call_deadline_ms().is_none());
+        let mut client = ClientMock::default();
+        service.handle_call_timeout(&mut client, &mut pico).await;
+        assert!(client.sent_commands.is_empty());
     }
 
     #[tokio::test]
