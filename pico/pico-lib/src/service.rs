@@ -144,7 +144,7 @@ impl Service {
         pico: &mut U,
         index: u32,
     ) {
-        if let Some(sms) = read_sms(client, pico, index).await.ok() {
+        if let Ok(sms) = read_sms(client, pico, index).await {
             if sms.stat == SmsStat::ReceivedUnread {
                 let mut parts = sms.message.split('/');
                 let (Some(prefix), Some(command), Some(password), None) =
@@ -216,46 +216,31 @@ impl Service {
                         self.cfg.service_enabled = s.value;
                     }
 
-                    if let Some(r) = &w.refresh {
-                        if r.value {
-                            self.update_battery(client, pico).await;
-                            self.refresh(client, pico).await;
-                        }
+                    let should_refresh = w.refresh.is_some_and(|r| r.value);
+                    if should_refresh {
+                        self.update_battery(client, pico).await;
+                        self.refresh(client, pico).await;
                     }
 
                     if let Some(p) = w.park {
                         if p.value {
-                            if let Some(location) = &self.status.location {
-                                self.save_park_location(
-                                    client,
-                                    pico,
-                                    &Location {
-                                        latitude: location.latitude,
-                                        longitude: location.longitude,
-                                        accuracy: location.accuracy,
-                                        unix_timestamp_millis: location.unix_timestamp_millis,
-                                    },
-                                )
-                                .await;
+                            if let Some(location) = self.status.location {
+                                self.save_park_location(location);
                             } else {
-                                self.clear_park_location(client, pico).await;
+                                self.clear_park_location();
                             }
                         } else {
-                            self.clear_park_location(client, pico).await;
+                            self.clear_park_location();
                         }
                     }
 
-                    if let Some(r) = w.refresh {
-                        if r.value {
-                            self.send_message(client, pico, &phone_number, &receiver.source, None)
-                                .await;
-                        }
+                    if should_refresh {
+                        self.send_message(client, pico, &phone_number, &receiver.source, None)
+                            .await;
                     }
 
-                    if let Some(c) = w.call {
-                        if c.value {
-                            call_number(client, pico, &phone_number, FIVE_MINUTES_IN_MILLIS).await;
-                        }
+                    if w.call.is_some_and(|c| c.value) {
+                        call_number(client, pico, &phone_number, FIVE_MINUTES_IN_MILLIS).await;
                     }
                 }
             }
@@ -279,7 +264,7 @@ impl Service {
                 let now = pico.rtc_now_millis();
                 if (now - self.status.last_battery_alert) > THREE_HOURS {
                     self.status.last_battery_alert = now;
-                    let message = format!("Battery alert {:.2} %!", self.status.battery);
+                    let message = format!("Battery alert {:.2} %!", self.status.battery * 100.0);
                     send_sms(
                         client,
                         pico,
@@ -324,12 +309,12 @@ impl Service {
 
         info!("GPS location after accuracy adjusted {}", new_location);
 
-        if let Some(p) = &self.status.park_location {
+        if let Some(p) = self.status.park_location {
             if is_distance_big_enough(&new_location, &p) {
                 // Car Theft detected
                 self.send_debug_message(client, pico, Some(crate::poro::Status::CarTheftDetected))
                     .await;
-                self.clear_park_location(client, pico).await;
+                self.clear_park_location();
                 self.call_paired_phone(client, pico).await;
             } else {
                 // Update park location (accuracy might have improved)
@@ -363,7 +348,7 @@ impl Service {
                         MINIMUM_PARK_LOCATION_ACCURACY_IN_METERS,
                     ) < p.accuracy
                     {
-                        self.save_park_location(client, pico, &new_location).await;
+                        self.save_park_location(new_location);
                         self.send_debug_message(
                             client,
                             pico,
@@ -381,7 +366,7 @@ impl Service {
                     > TWENTY_FIVE_MINUTES_IN_MILLIS as i64
                 {
                     // Parking detected
-                    self.save_park_location(client, pico, &new_location).await;
+                    self.save_park_location(new_location);
                     self.send_debug_message(
                         client,
                         pico,
@@ -394,22 +379,22 @@ impl Service {
             }
         }
 
-        self.save_location(client, pico, &new_location).await;
+        self.save_location(new_location);
     }
 
     async fn call_paired_phone<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
-        &mut self,
+        &self,
         client: &mut T,
         pico: &mut U,
     ) {
         info!("Service: call paired phone='{}'", &self.cfg.phone_number);
-        if self.cfg.phone_number.len() > 0 {
+        if !self.cfg.phone_number.is_empty() {
             call_number(client, pico, &self.cfg.phone_number, FIVE_MINUTES_IN_MILLIS).await;
         }
     }
 
     async fn send_debug_message<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
-        &mut self,
+        &self,
         client: &mut T,
         pico: &mut U,
         status: Option<crate::poro::Status>,
@@ -418,23 +403,20 @@ impl Service {
             "Service: send debug message dbg='{}' phone='{}' status='{}'",
             self.cfg.debug_alerts, &self.cfg.phone_number, status
         );
-        if self.cfg.debug_alerts {
-            if self.cfg.phone_number.len() > 0 {
-                let phone_number = self.cfg.phone_number.clone();
-                self.send_message(
-                    client,
-                    pico,
-                    &phone_number,
-                    &crate::poro::Source::SmsMachine,
-                    status,
-                )
-                .await;
-            }
+        if self.cfg.debug_alerts && !self.cfg.phone_number.is_empty() {
+            self.send_message(
+                client,
+                pico,
+                &self.cfg.phone_number,
+                &crate::poro::Source::SmsMachine,
+                status,
+            )
+            .await;
         }
     }
 
     async fn send_message<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
-        &mut self,
+        &self,
         client: &mut T,
         pico: &mut U,
         phone_number: &String<30>,
@@ -506,39 +488,18 @@ impl Service {
         }
     }
 
-    async fn save_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
-        &mut self,
-        _client: &mut T,
-        _pico: &mut U,
-        location: &Location,
-    ) {
-        self.status.location = Some(Location {
-            latitude: location.latitude,
-            longitude: location.longitude,
-            accuracy: location.accuracy,
-            unix_timestamp_millis: location.unix_timestamp_millis,
-        });
+    fn save_location(&mut self, location: Location) {
+        self.status.location = Some(location);
     }
 
-    async fn save_park_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
-        &mut self,
-        _client: &mut T,
-        _pico: &mut U,
-        location: &Location,
-    ) {
+    fn save_park_location(&mut self, location: Location) {
         self.status.park_location = Some(Location {
-            latitude: location.latitude,
-            longitude: location.longitude,
             accuracy: f64::max(location.accuracy, MINIMUM_PARK_LOCATION_ACCURACY_IN_METERS),
-            unix_timestamp_millis: location.unix_timestamp_millis,
+            ..location
         });
     }
 
-    async fn clear_park_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
-        &mut self,
-        _client: &mut T,
-        _pico: &mut U,
-    ) {
-        self.status.park_location = None
+    fn clear_park_location(&mut self) {
+        self.status.park_location = None;
     }
 }

@@ -19,18 +19,18 @@ pub fn get_distance_in_meters(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64
     let a = pow(sin(d_lat / 2.0f64), 2f64)
         + pow(sin(d_lon / 2.0f64), 2f64) * cos(lat1.to_radians()) * cos(lat2.to_radians());
     let c = 2.0f64 * asin(sqrt(a));
-    return earth_radius_in_meters * c;
+    earth_radius_in_meters * c
 }
 
 pub fn is_distance_big_enough(l1: &Location, l2: &Location) -> bool {
-    return get_distance_in_meters(l1.latitude, l1.longitude, l2.latitude, l2.longitude)
-        > (l1.accuracy + l2.accuracy);
+    get_distance_in_meters(l1.latitude, l1.longitude, l2.latitude, l2.longitude)
+        > (l1.accuracy + l2.accuracy)
 }
 
 // https://gis.stackexchange.com/questions/111004/translating-hdop-pdop-and-vdop-to-metric-accuracy-from-given-nmea-strings
 pub fn estimate_gps_accuracy(pdop: f64) -> f64 {
     // Accuracy 2.5m CEP (circular error probable)
-    return 2.5 * pdop;
+    2.5 * pdop
 }
 
 pub fn as_tokens(input: String, delimiter: &'static str) -> VecDeque<String> {
@@ -39,7 +39,7 @@ pub fn as_tokens(input: String, delimiter: &'static str) -> VecDeque<String> {
     for part in parts {
         tokens.push_back(String::from(part));
     }
-    return tokens;
+    tokens
 }
 
 pub fn bytes_to_string<const N: usize>(
@@ -49,7 +49,7 @@ pub fn bytes_to_string<const N: usize>(
     for c in bytes.into_iter() {
         let _ = data.push(*c);
     }
-    return atat::heapless::String::<N>::from_utf8(data).unwrap();
+    atat::heapless::String::<N>::from_utf8(data).unwrap()
 }
 
 pub fn truncate_to_heapless<const N: usize>(s: &str) -> atat::heapless::String<N> {

@@ -141,8 +141,12 @@ impl SmsStat {
             SmsStat::All => "ALL",
         }
     }
+}
 
-    fn from_str(input: &str) -> Result<SmsStat, &'static str> {
+impl core::str::FromStr for SmsStat {
+    type Err = &'static str;
+
+    fn from_str(input: &str) -> Result<SmsStat, Self::Err> {
         match input {
             "REC UNREAD" => Ok(SmsStat::ReceivedUnread),
             "REC READ" => Ok(SmsStat::ReceivedRead),
@@ -404,7 +408,7 @@ pub async fn read_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
                 };
 
             Ok(Sms {
-                stat: SmsStat::from_str(&v.stat)?,
+                stat: v.stat.as_str().parse()?,
                 phone_number: v.sn.text,
                 unix_timestamp_millis: (offset_date_time.unix_timestamp_nanos() / 1_000_000) as i64,
                 message: v.message.text,
