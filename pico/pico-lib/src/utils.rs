@@ -132,4 +132,13 @@ mod tests {
             get_distance_in_meters(46.7624859f64, 18.6304591f64, 46.7624859f64, 18.6304591f64)
         );
     }
+
+    #[test]
+    fn test_truncate_to_heapless() {
+        assert_eq!(truncate_to_heapless::<5>("abcdef").as_str(), "abcde");
+        // 'é' is 2 bytes in UTF-8, so capacity 4 fits "aéb" (4 bytes), capacity 3 fits "aé" (3 bytes), capacity 2 fits "a"
+        assert_eq!(truncate_to_heapless::<2>("aéb").as_str(), "a");
+        assert_eq!(truncate_to_heapless::<3>("aéb").as_str(), "aé");
+        assert_eq!(truncate_to_heapless::<4>("aéb").as_str(), "aéb");
+    }
 }

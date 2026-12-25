@@ -503,3 +503,235 @@ impl Service {
         self.status.park_location = None;
     }
 }
+
+#[cfg(test)]
+extern crate std;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::at::tests::{ClientMock, PicoMock};
+    use crate::hexstr::encode_utf16_hex_string;
+
+    fn test_service() -> Service {
+        Service {
+            cfg: Configuration {
+                phone_number: String::try_from("+36301234567").unwrap(),
+                sms_password: String::try_from("12345").unwrap(),
+                service_enabled: true,
+                locator_poll_count: 1,
+                check_period_seconds: 15 * 60,
+                call_after_boot: false,
+                debug_alerts: true,
+                battery_alerts: true,
+                detect_parking: true,
+                keep_n_sms: 20,
+            },
+            status: DeviceStatus {
+                last_big_location_change: 0,
+                location: None,
+                park_location: None,
+                battery: 1.0,
+                last_battery_alert: 0,
+            },
+        }
+    }
+
+    fn cmgr_response(stat: &str, sender: &str, message: &str) -> alloc::string::String {
+        let sender_hex: String<256> = encode_utf16_hex_string(sender.as_bytes()).unwrap();
+        let msg_hex: String<640> = encode_utf16_hex_string(message.as_bytes()).unwrap();
+        format!("+CMGR: \"{stat}\",\"{sender_hex}\",\"\",\"26/01/10,17:25:32+04\"\r\n{msg_hex}\r\n")
+    }
+
+    fn push_sms_ok(client: &mut ClientMock<'_>) {
+        client.results.push_back(Ok(b""));
+        client.results.push_back(Ok(b"+CMGS: 1"));
+    }
+
+    #[tokio::test]
+    async fn test_handle_incoming_call_paired_answers() {
+        let mut service = test_service();
+        let mut client = ClientMock::default();
+        client.results.push_back(Ok(b""));
+        let mut pico = PicoMock::default();
+
+        let paired = String::<30>::try_from("+36301234567").unwrap();
+        service
+            .handle_incoming_call(&mut client, &mut pico, &paired)
+            .await;
+
+        assert_eq!(pico.sleep_calls.as_slice(), &[2000]);
+        assert_eq!(client.sent_commands.len(), 1);
+        assert_eq!(client.sent_commands[0], "ATA\r");
+    }
+
+    #[tokio::test]
+    async fn test_handle_incoming_call_unknown_hangs_up() {
+        let mut service = test_service();
+        let mut client = ClientMock::default();
+        client.results.push_back(Ok(b""));
+        let mut pico = PicoMock::default();
+
+        let unknown = String::<30>::try_from("+36309999999").unwrap();
+        service
+            .handle_incoming_call(&mut client, &mut pico, &unknown)
+            .await;
+
+        assert!(pico.sleep_calls.is_empty());
+        assert_eq!(client.sent_commands.len(), 1);
+        assert_eq!(client.sent_commands[0], "ATH\r");
+    }
+
+    #[tokio::test]
+    async fn test_update_battery_scales_and_rate_limits_alert() {
+        let mut service = test_service();
+        let mut client = ClientMock::default();
+        let mut pico = PicoMock {
+            uptime_millis: 4 * 60 * 60 * 1000,
+            ..Default::default()
+        };
+
+        client.results.push_back(Ok(b"+CBC: 0,20,3700\r\n"));
+        push_sms_ok(&mut client);
+        service.update_battery(&mut client, &mut pico).await;
+
+        assert!((service.status.battery - 0.20).abs() < 1e-6);
+        assert_eq!(client.sent_commands.len(), 3);
+        let expected_body: String<640> =
+            encode_utf16_hex_string(b"Battery alert 20.00 %!").unwrap();
+        assert_eq!(
+            client.sent_commands[2],
+            format!("{}\x1a", expected_body.as_str())
+        );
+
+        // Second low-battery reading within 3 hours must not send another SMS.
+        client.sent_commands.clear();
+        pico.uptime_millis += 60 * 60 * 1000;
+        client.results.push_back(Ok(b"+CBC: 0,15,3600\r\n"));
+        service.update_battery(&mut client, &mut pico).await;
+
+        assert!((service.status.battery - 0.15).abs() < 1e-6);
+        assert_eq!(client.sent_commands.len(), 1);
+        assert_eq!(client.sent_commands[0], "AT+CBC\r");
+    }
+
+    #[tokio::test]
+    async fn test_handle_sms_wrong_password_and_extra_slash_ignored() {
+        let mut service = test_service();
+        let mut pico = PicoMock::default();
+
+        for body in ["$tATA/service off/wrong", "$tATA/service off/12345/extra"] {
+            let resp = cmgr_response("REC UNREAD", "+36301234567", body);
+            let mut client = ClientMock::default();
+            client.results.push_back(Ok(resp.as_bytes()));
+            service.handle_sms(&mut client, &mut pico, 1).await;
+            assert!(service.cfg.service_enabled);
+            assert_eq!(client.sent_commands.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_handle_sms_too_long_sender_does_not_panic() {
+        let mut service = test_service();
+        let mut pico = PicoMock::default();
+        let long_sender = "+3630123456789012345678901234567890";
+        let resp = cmgr_response("REC UNREAD", long_sender, "$tATA/service off/12345");
+        let mut client = ClientMock::default();
+        client.results.push_back(Ok(resp.as_bytes()));
+
+        service.handle_sms(&mut client, &mut pico, 1).await;
+        assert!(service.cfg.service_enabled);
+    }
+
+    #[tokio::test]
+    async fn test_handle_sms_service_and_park_commands() {
+        let mut service = test_service();
+        service.status.location = Some(Location {
+            latitude: 47.0,
+            longitude: 19.0,
+            accuracy: 25.0,
+            unix_timestamp_millis: 1_767_300_000_000,
+        });
+        let mut pico = PicoMock::default();
+
+        let off_resp = cmgr_response("REC UNREAD", "+36301234567", "$tATA/service off/12345");
+        let mut client = ClientMock::default();
+        client.results.push_back(Ok(off_resp.as_bytes()));
+        service.handle_sms(&mut client, &mut pico, 1).await;
+        assert!(!service.cfg.service_enabled);
+
+        let park_on = cmgr_response("REC UNREAD", "+36301234567", "$tATA/park on/12345");
+        let mut client = ClientMock::default();
+        client.results.push_back(Ok(park_on.as_bytes()));
+        service.handle_sms(&mut client, &mut pico, 2).await;
+        let park = service.status.park_location.unwrap();
+        assert_eq!(park.accuracy, MINIMUM_PARK_LOCATION_ACCURACY_IN_METERS);
+
+        let park_off = cmgr_response("REC UNREAD", "+36301234567", "$tATA/park off/12345");
+        let mut client = ClientMock::default();
+        client.results.push_back(Ok(park_off.as_bytes()));
+        service.handle_sms(&mut client, &mut pico, 3).await;
+        assert!(service.status.park_location.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_refresh_detects_parking_then_theft() {
+        let mut service = test_service();
+        let mut pico = PicoMock {
+            uptime_millis: 1_767_300_000_000,
+            ..Default::default()
+        };
+
+        // 1. Initial fix at 2026-01-01 12:00:00
+        let fix1 = b"+CGNSINF: 1,1,20260101120000.000,47.000000,19.000000,100.0,0.0,0.0,1,,1.0,2.0,1.0,,8,6,2,,40,5.0,5.0\r\n";
+        let mut client = ClientMock::default();
+        client.results.push_back(Ok(b""));
+        client.results.push_back(Ok(fix1));
+        client.results.push_back(Ok(b""));
+        service.refresh(&mut client, &mut pico).await;
+        assert!(service.status.park_location.is_none());
+        assert!(service.status.location.is_some());
+
+        // 2. Stationary fix 30 minutes later -> detects parking and sends debug SMS
+        let fix2 = b"+CGNSINF: 1,1,20260101123000.000,47.000000,19.000000,100.0,0.0,0.0,1,,1.0,2.0,1.0,,8,6,2,,40,5.0,5.0\r\n";
+        let mut client = ClientMock::default();
+        client.results.push_back(Ok(b""));
+        client.results.push_back(Ok(fix2));
+        client.results.push_back(Ok(b""));
+        push_sms_ok(&mut client);
+        service.refresh(&mut client, &mut pico).await;
+        assert!(service.status.park_location.is_some());
+        assert!(
+            client
+                .sent_commands
+                .iter()
+                .any(|c| c.starts_with("AT+CMGS="))
+        );
+
+        // 3. Large move -> sends theft debug SMS, clears park location, calls paired phone
+        let fix3 = b"+CGNSINF: 1,1,20260101124000.000,47.050000,19.050000,100.0,50.0,0.0,1,,1.0,2.0,1.0,,8,6,2,,40,5.0,5.0\r\n";
+        let mut client = ClientMock::default();
+        client.results.push_back(Ok(b""));
+        client.results.push_back(Ok(fix3));
+        client.results.push_back(Ok(b""));
+        push_sms_ok(&mut client);
+        client.results.push_back(Ok(b"")); // ATD
+        client.results.push_back(Ok(b"")); // AT+CHUP;
+        service.refresh(&mut client, &mut pico).await;
+
+        assert!(service.status.park_location.is_none());
+        assert!(
+            client
+                .sent_commands
+                .iter()
+                .any(|c| c.starts_with("AT+CMGS="))
+        );
+        assert!(
+            client
+                .sent_commands
+                .iter()
+                .any(|c| c.starts_with("ATD+36301234567"))
+        );
+        assert!(client.sent_commands.iter().any(|c| c == "AT+CHUP;\r"));
+    }
+}
