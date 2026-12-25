@@ -1,7 +1,6 @@
 use defmt::Format;
 
 use alloc::format;
-use alloc::string::ToString;
 use atat::atat_derive::AtatCmd;
 use atat::atat_derive::AtatEnum;
 use atat::atat_derive::AtatResp;
@@ -185,7 +184,7 @@ pub async fn get_gsm_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
         &AtAttachGPRS {
             state: AttachState::Attach,
         },
-        "AtAttachGPRS ON".to_string(),
+        "AtAttachGPRS ON",
     )
     .await
     .is_err()
@@ -201,7 +200,7 @@ pub async fn get_gsm_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
             &AtAttachGPRS {
                 state: AttachState::Detach,
             },
-            "AtAttachGPRS OFF".to_string(),
+            "AtAttachGPRS OFF",
         )
         .await
         .ok();
@@ -214,7 +213,7 @@ pub async fn get_gsm_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
             user_name: None,
             password: None,
         },
-        "AtSetApnWrite".to_string(),
+        "AtSetApnWrite",
     )
     .await
     .is_err()
@@ -226,7 +225,7 @@ pub async fn get_gsm_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
     if send_command_logged(
         client,
         &AtBringUpWirelessConnectionExecute,
-        "AtBringUpWirelessConnectionExecute".to_string(),
+        "AtBringUpWirelessConnectionExecute",
     )
     .await
     .is_err()
@@ -243,7 +242,7 @@ pub async fn get_gsm_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
     match send_command_logged(
         client,
         &AtGetLocalIPAddressExecute,
-        "AtGetLocalIPAddressExecute".to_string(),
+        "AtGetLocalIPAddressExecute",
     )
     .await
     {
@@ -262,7 +261,7 @@ pub async fn get_gsm_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
             con_param_tag: Some(String::<50>::try_from("Contype").unwrap()),
             con_param_value: Some(String::<64>::try_from("GPRS").unwrap()),
         },
-        "AtSetBearerWrite GPRS".to_string(),
+        "AtSetBearerWrite GPRS",
     )
     .await
     .is_err()
@@ -279,7 +278,7 @@ pub async fn get_gsm_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
             con_param_tag: Some(String::<50>::try_from("APN").unwrap()),
             con_param_value: Some(String::<64>::try_from(apn).unwrap()),
         },
-        "AtSetBearerWrite APN".to_string(),
+        "AtSetBearerWrite APN",
     )
     .await
     .is_err()
@@ -296,7 +295,7 @@ pub async fn get_gsm_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
             con_param_tag: None,
             con_param_value: None,
         },
-        "AtSetBearerWrite ACTIVATE".to_string(),
+        "AtSetBearerWrite ACTIVATE",
     )
     .await
     .is_err()
@@ -314,7 +313,7 @@ pub async fn get_gsm_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
                 con_param_tag: None,
                 con_param_value: None,
             },
-            "AtSetBearerWrite DEACTIVATE".to_string(),
+            "AtSetBearerWrite DEACTIVATE",
         )
         .await
         .ok();
@@ -327,7 +326,7 @@ pub async fn get_gsm_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
             para: Para::ServerAddress,
             value: Some(String::<50>::try_from("lbs-simcom.com:3002").unwrap()),
         },
-        "AtBaseStationLocationConfWrite".to_string(),
+        "AtBaseStationLocationConfWrite",
     )
     .await
     .is_err()
@@ -339,6 +338,7 @@ pub async fn get_gsm_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
 
     for i in 0..max_retries {
         pico.sleep(1000).await;
+        info!("GSM location attempt {}", i);
         match send_command_logged(
             client,
             &AtBaseStationLocationWrite {
@@ -348,7 +348,7 @@ pub async fn get_gsm_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
                 latitude: None,
                 lon_type: None,
             },
-            format!("AtBaseStationLocationWrite {}", i),
+            "AtBaseStationLocationWrite",
         )
         .await
         {
