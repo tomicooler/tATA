@@ -1,6 +1,9 @@
-[target.'cfg(all(target_arch = "arm", target_os = "none"))']
+[target.thumbv6m-none-eabi]
 runner = "probe-rs run --chip RP2040"
 #runner = "elf2uf2-rs"
+
+[target."thumbv8m.main-none-eabihf"]
+runner = "probe-rs run --chip RP2350"
 
 [build]
 target = "thumbv6m-none-eabi"

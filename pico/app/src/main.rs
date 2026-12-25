@@ -1,17 +1,31 @@
 #![no_std]
 #![no_main]
 
+#[cfg(all(feature = "rp2040", feature = "rp2350"))]
+compile_error!("Features `rp2040` and `rp2350` are mutually exclusive.");
+
+#[cfg(not(any(feature = "rp2040", feature = "rp2350")))]
+compile_error!("Enable either the `rp2040` or `rp2350` feature.");
+
 use atat::asynch::Client;
 use atat::heapless::String;
 use atat::{AtatIngress, DefaultDigester, Ingress, ResponseSlot, UrcChannel};
 use defmt::*;
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either3, select3};
+use embassy_rp::Peri;
 use embassy_rp::adc::{Adc, Channel, Config, InterruptHandler as AdcInterruptHandler};
+#[cfg(feature = "rp2350")]
+use embassy_rp::aon_timer::{AonTimer, Config as AonTimerConfig, DateTime, DayOfWeek};
 use embassy_rp::bind_interrupts;
 use embassy_rp::flash::{Async as FlashAsync, Flash};
 use embassy_rp::gpio::{Level, Output, Pull};
-use embassy_rp::peripherals::{DMA_CH0, FLASH, RTC, UART0};
+#[cfg(feature = "rp2350")]
+use embassy_rp::peripherals::POWMAN;
+#[cfg(feature = "rp2040")]
+use embassy_rp::peripherals::RTC;
+use embassy_rp::peripherals::{DMA_CH0, FLASH, UART0};
+#[cfg(feature = "rp2040")]
 use embassy_rp::rtc::{DateTime, DateTimeFilter, DayOfWeek, Rtc};
 use embassy_rp::uart::{self, BufferedInterruptHandler, BufferedUart, BufferedUartRx};
 use embassy_sync::pubsub;
@@ -40,14 +54,27 @@ static HEAP: Heap = Heap::empty();
 const INGRESS_BUF_SIZE: usize = 1024;
 const URC_CAPACITY: usize = 16;
 const URC_SUBSCRIBERS: usize = 3;
+#[cfg(feature = "rp2040")]
 const FLASH_SIZE: usize = 2 * 1024 * 1024;
+#[cfg(feature = "rp2040")]
 const STORAGE_START: u32 = 0x1F_0000;
+#[cfg(feature = "rp2040")]
 const STORAGE_END: u32 = 0x20_0000;
+
+#[cfg(feature = "rp2350")]
+const FLASH_SIZE: usize = 4 * 1024 * 1024;
+#[cfg(feature = "rp2350")]
+const STORAGE_START: u32 = 0x3F_0000;
+#[cfg(feature = "rp2350")]
+const STORAGE_END: u32 = 0x40_0000;
 
 bind_interrupts!(struct Irqs {
     UART0_IRQ => BufferedInterruptHandler<UART0>;
     ADC_IRQ_FIFO => AdcInterruptHandler;
+    #[cfg(feature = "rp2040")]
     RTC_IRQ => embassy_rp::rtc::InterruptHandler;
+    #[cfg(feature = "rp2350")]
+    POWMAN_IRQ_TIMER => embassy_rp::aon_timer::InterruptHandler;
     DMA_IRQ_0 => embassy_rp::dma::InterruptHandler<DMA_CH0>;
 });
 
@@ -71,24 +98,11 @@ async fn main(spawner: Spawner) {
     let mut pico = Pico {
         led: Output::new(p.PIN_25, Level::Low),
         power: Output::new(p.PIN_14, Level::Low),
-        rtc: Rtc::new(p.RTC, Irqs),
+        #[cfg(feature = "rp2040")]
+        clock: BoardClock::new(p.RTC, Irqs),
+        #[cfg(feature = "rp2350")]
+        clock: BoardClock::new(p.POWMAN, Irqs),
     };
-
-    if !pico.rtc.is_running() {
-        let now = DateTime {
-            year: 2000,
-            month: 1,
-            day: 1,
-            day_of_week: DayOfWeek::Saturday,
-            hour: 0,
-            minute: 0,
-            second: 0,
-        };
-        pico.rtc.set_datetime(now).unwrap();
-        // The rp2040 chip will always add a Feb 29th on every year that is divisible by 4,
-        // but this may be incorrect (e.g. on century years)
-        pico.rtc.set_leap_year_check(false);
-    }
 
     let mut adc = Adc::new(p.ADC, Irqs, Config::default());
     let mut p26 = Channel::new_pin(p.PIN_26, Pull::None);
@@ -173,8 +187,7 @@ async fn main(spawner: Spawner) {
     let mut service = Service::new(cfg, status);
 
     service.init(&mut client, &mut pico).await;
-    pico.rtc
-        .schedule_alarm(DateTimeFilter::default().second(30));
+    pico.clock.schedule_initial_alarm();
 
     loop {
         let call_remaining_ms = service
@@ -187,11 +200,17 @@ async fn main(spawner: Spawner) {
             }
         };
 
-        match select3(pico.rtc.wait_for_alarm(), sub.next_message(), call_timeout).await {
+        match select3(
+            pico.clock.wait_for_alarm(),
+            sub.next_message(),
+            call_timeout,
+        )
+        .await
+        {
             // Alarm triggered
             Either3::First(_) => {
                 pico.set_led_high();
-                let dt = pico.rtc.now().unwrap();
+                let dt = pico.clock.now();
                 info!(
                     "ALARM TRIGGERED! Now: {}-{:02}-{:02} {}:{:02}:{:02} Pin26 ADC: {} Temperature: {}",
                     dt.year,
@@ -211,17 +230,14 @@ async fn main(spawner: Spawner) {
                     service.refresh(&mut client, &mut pico, &mut store).await;
                 }
 
-                let check_period_minutes =
-                    ((service.cfg.check_period_seconds + 59) / 60).clamp(1, 59) as u8;
-                pico.rtc.schedule_alarm(
-                    DateTimeFilter::default().minute((dt.minute + check_period_minutes) % 60),
-                );
+                pico.clock
+                    .schedule_periodic_alarm(service.cfg.check_period_seconds);
                 pico.set_led_low();
             }
             // Unsolicited Message
             Either3::Second(m) => {
                 pico.set_led_high();
-                let dt = pico.rtc.now().unwrap();
+                let dt = pico.clock.now();
                 info!(
                     "URC! Now: {}-{:02}-{:02} {}:{:02}:{:02} Pin26 ADC: {} Temperature: {}",
                     dt.year,
@@ -298,7 +314,7 @@ async fn watchdog_task(mut watchdog: Watchdog) -> ! {
 }
 
 fn convert_to_celsius(raw_temp: u16) -> f32 {
-    // According to chapter 4.9.5. Temperature Sensor in RP2040 datasheet
+    // According to the temperature sensor section of the RP2040/RP2350 datasheets
     let temp = 27.0 - (raw_temp as f32 * 3.3 / 4096.0 - 0.706) / 0.001721;
     let sign = if temp < 0.0 { -1.0 } else { 1.0 };
     let rounded_temp_x10: i16 = ((temp * 10.0) + 0.5 * sign) as i16;
@@ -402,10 +418,145 @@ impl Store for FlashStore<'_> {
     }
 }
 
+#[cfg(feature = "rp2040")]
+struct BoardClock<'a> {
+    rtc: Rtc<'a, RTC>,
+}
+
+#[cfg(feature = "rp2040")]
+impl<'a> BoardClock<'a> {
+    fn new(rtc: Peri<'a, RTC>, irqs: Irqs) -> Self {
+        let mut rtc = Rtc::new(rtc, irqs);
+        if !rtc.is_running() {
+            let now = DateTime {
+                year: 2000,
+                month: 1,
+                day: 1,
+                day_of_week: DayOfWeek::Saturday,
+                hour: 0,
+                minute: 0,
+                second: 0,
+            };
+            rtc.set_datetime(now).unwrap();
+            // The rp2040 chip will always add a Feb 29th on every year that is divisible by 4,
+            // but this may be incorrect (e.g. on century years)
+            rtc.set_leap_year_check(false);
+        }
+        Self { rtc }
+    }
+
+    fn now(&self) -> DateTime {
+        self.rtc.now().unwrap()
+    }
+
+    fn now_millis(&self) -> i64 {
+        self.now().timestamp_millis().unwrap() as i64
+    }
+
+    fn set_time_millis(&mut self, millis: i64) {
+        self.rtc
+            .set_datetime(DateTime::from_timestamp_millis(millis as u64).unwrap())
+            .unwrap();
+    }
+
+    fn schedule_initial_alarm(&mut self) {
+        self.rtc
+            .schedule_alarm(DateTimeFilter::default().second(30));
+    }
+
+    fn schedule_periodic_alarm(&mut self, check_period_seconds: u32) {
+        let dt = self.now();
+        let check_period_minutes = ((check_period_seconds + 59) / 60).clamp(1, 59) as u8;
+        self.rtc.schedule_alarm(
+            DateTimeFilter::default().minute((dt.minute + check_period_minutes) % 60),
+        );
+    }
+
+    async fn wait_for_alarm(&mut self) {
+        self.rtc.wait_for_alarm().await;
+    }
+}
+
+#[cfg(feature = "rp2350")]
+struct BoardClock<'a> {
+    timer: AonTimer<'a>,
+    alarm_target_ms: Option<u64>,
+}
+
+#[cfg(feature = "rp2350")]
+impl<'a> BoardClock<'a> {
+    fn new(powman: Peri<'a, POWMAN>, irqs: Irqs) -> Self {
+        let mut timer = AonTimer::new(powman, irqs, AonTimerConfig::default());
+        if !timer.is_running() {
+            let now = DateTime {
+                year: 2000,
+                month: 1,
+                day: 1,
+                day_of_week: DayOfWeek::Saturday,
+                hour: 0,
+                minute: 0,
+                second: 0,
+            };
+            timer.set_datetime(now).unwrap();
+            timer.start();
+        }
+        Self {
+            timer,
+            alarm_target_ms: None,
+        }
+    }
+
+    fn now(&self) -> DateTime {
+        self.timer.now_as_datetime().unwrap()
+    }
+
+    fn now_millis(&self) -> i64 {
+        self.timer.now() as i64
+    }
+
+    fn set_time_millis(&mut self, millis: i64) {
+        let old_ms = self.timer.now();
+        let new_ms = millis.max(0) as u64;
+        let was_running = self.timer.is_running();
+        if was_running {
+            self.timer.stop();
+        }
+        self.timer.set_counter(new_ms);
+        if was_running {
+            self.timer.start();
+        }
+        if let Some(alarm_ms) = self.alarm_target_ms {
+            let remaining = alarm_ms.saturating_sub(old_ms).max(1);
+            let next_alarm = new_ms.saturating_add(remaining);
+            self.alarm_target_ms = Some(next_alarm);
+            let _ = self.timer.set_alarm(next_alarm);
+        }
+    }
+
+    fn schedule_initial_alarm(&mut self) {
+        self.schedule_alarm_secs(30);
+    }
+
+    fn schedule_periodic_alarm(&mut self, check_period_seconds: u32) {
+        self.schedule_alarm_secs(check_period_seconds.max(1) as u64);
+    }
+
+    fn schedule_alarm_secs(&mut self, secs: u64) {
+        let alarm_ms = self.timer.now().saturating_add(secs.saturating_mul(1000));
+        self.alarm_target_ms = Some(alarm_ms);
+        let _ = self.timer.set_alarm(alarm_ms);
+    }
+
+    async fn wait_for_alarm(&mut self) {
+        self.timer.wait_for_alarm().await;
+        self.alarm_target_ms = None;
+    }
+}
+
 struct Pico<'a> {
     led: Output<'a>,
     power: Output<'a>,
-    rtc: Rtc<'a, RTC>,
+    clock: BoardClock<'a>,
 }
 
 impl at::PicoHW for Pico<'_> {
@@ -453,13 +604,10 @@ impl at::PicoHW for Pico<'_> {
     }
 
     fn rtc_now_millis(&mut self) -> i64 {
-        let dt = self.rtc.now().unwrap();
-        dt.timestamp_millis().unwrap() as i64
+        self.clock.now_millis()
     }
 
     fn set_rtc_time(&mut self, millis: i64) {
-        self.rtc
-            .set_datetime(DateTime::from_timestamp_millis(millis as u64).unwrap())
-            .unwrap();
+        self.clock.set_time_millis(millis);
     }
 }

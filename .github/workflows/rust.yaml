@@ -15,8 +15,10 @@ jobs:
     steps:
     - uses: actions/checkout@v5
     - uses: actions-rust-lang/setup-rust-toolchain@v1
-    - name: Build
+    - name: Build (Pico 1 / RP2040)
       run: cd pico/app && cargo build --verbose
+    - name: Build (Pico 2 / RP2350)
+      run: cd pico/app && cargo build --target thumbv8m.main-none-eabihf --no-default-features --features rp2350 --verbose
     - name: Tests
       run: cd pico/pico-lib && cargo test --verbose
     - name: Format

@@ -1,6 +1,6 @@
 # tATA — the Anti Theft Auto
 
-A car anti-theft and GPS/GSM tracking firmware written in `#![no_std]` Rust for a **Raspberry Pi Pico (RP2040)** paired with a **[Waveshare Pico-SIM868 GSM/GPRS/GNSS](https://www.waveshare.com/wiki/Pico-SIM868-GSM/GPRS/GNSS)** module.
+A car anti-theft and GPS/GSM tracking firmware written in `#![no_std]` Rust for a **Raspberry Pi Pico (RP2040, default) or Pico 2 (RP2350)** paired with a **[Waveshare Pico-SIM868 GSM/GPRS/GNSS](https://www.waveshare.com/wiki/Pico-SIM868-GSM/GPRS/GNSS)** module.
 
 [![tATA video](https://img.youtube.com/vi/vHlMRs05CKg/0.jpg)](https://www.youtube.com/watch?v=vHlMRs05CKg)
 
@@ -25,14 +25,14 @@ flowchart LR
     Net <--> Modem["Pico-SIM868 (GSM/GPRS/GNSS)"]
     Sats["GNSS Satellites"] --> Modem
     Modem <-->|"UART0 (AT & URCs) + GP14 PWRKEY"| Pico["Raspberry Pi Pico (RP2040)"]
-    Pico <-->|"64 KiB MapStorage (postcard)"| Flash["Internal Flash (0x101F0000..0x10200000)"]
+    Pico <-->|"64 KiB MapStorage (postcard)"| Flash["Internal Flash (last 64 KiB)"]
 ```
 
 1. **Boot & initialization**
-   - Loads `Configuration` and `DeviceStatus` from the last 64 KiB of flash (saves defaults on first boot or schema mismatch).
+   - Loads `Configuration` and `DeviceStatus` from the last 64 KiB of flash (`0x101F0000..0x10200000` on Pico 1, `0x103F0000..0x10400000` on Pico 2; saves defaults on first boot or schema mismatch).
    - Starts the hardware watchdog (6 s timeout, fed every 2 s).
    - Probes the SIM868 with `AT` (calling the `GP14` `PWRKEY` power-on sequence only if unresponsive), locks baud rate to `115200`, ensures full RF (`AT+CFUN=1`), waits for SIM readiness (`AT+CPIN?`), and waits for voice/SMS registration (`AT+CREG?`).
-   - Initializes call audio/CLIP, UCS2 SMS mode, syncs the RP2040 RTC from GNSS time, and optionally calls the paired phone (`bootcall`).
+   - Initializes call audio/CLIP, UCS2 SMS mode, syncs the board clock (RTC on RP2040, AON timer on RP2350) from GNSS time, and optionally calls the paired phone (`bootcall`).
 2. **Main event loop**
    - **Periodic RTC alarm** (interval from `checksecs`): when `service` is enabled, checks battery level and runs a location refresh (GPS first, GSM fallback if an APN is set), updating parking/theft state and persisting status to flash.
    - **Incoming SMS (`+CMTI`)**: parses `$tATA/...` (human-readable) or `$TATA/...` (machine-encoded) commands, authenticates with the password, executes actions, persists changes, and replies by SMS.
@@ -120,7 +120,7 @@ All operational commands use the format `<prefix>/<command>/<password>`:
 ## Project Structure
 
 - `pico/` — Active Rust firmware workspace:
-  - `pico/app/` (`tATA-pico`) — RP2040 binary (`embassy-rp`, `embassy-executor`, `atat`, `sequential-storage`, `defmt`).
+  - `pico/app/` (`tATA-pico`) — RP2040/RP2350 binary (`embassy-rp`, `embassy-executor`, `atat`, `sequential-storage`, `defmt`).
   - `pico/pico-lib/` — `#![no_std]` library containing SIM868 AT drivers, URC definitions, UCS2 SMS encoding, wire serialization (`poro.rs`), persistence (`store.rs`), and `Service` business logic.
   - `pico/machine-derive/` — Proc-macro crate for `poro.rs` serialization.
 - `app/` — Legacy Android Studio/Gradle companion app (*Watcher SMS*, 2014–2018).
@@ -143,18 +143,23 @@ Building and flashing the pico app:
 ```shell
 cd pico/app
 
-# build for thumbv6m-none-eabi
+# Pico 1 (RP2040, default)
 cargo build
-
-# default run is with probe-rs, uf2 can also be generated, see .cargo/config.toml
 cargo run
-
-# attach to the app
 probe-rs attach --chip RP2040 ../target/thumbv6m-none-eabi/debug/tATA-pico
 
-# full flash erase (wipes firmware + stored config/status; resets to defaults on next boot)
+# full flash erase on Pico 1 (wipes firmware + stored config/status; resets to defaults on next boot)
 probe-rs erase --chip RP2040
 cargo run
+
+# Pico 2 (RP2350)
+cargo build --target thumbv8m.main-none-eabihf --no-default-features --features rp2350
+cargo run --target thumbv8m.main-none-eabihf --no-default-features --features rp2350
+probe-rs attach --chip RP2350 ../target/thumbv8m.main-none-eabihf/debug/tATA-pico
+
+# full flash erase on Pico 2 (wipes firmware + stored config/status; resets to defaults on next boot)
+probe-rs erase --chip RP2350
+cargo run --target thumbv8m.main-none-eabihf --no-default-features --features rp2350
 ```
 
 Running the tests, etc:
