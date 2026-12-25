@@ -40,15 +40,28 @@ pub mod tests {
             fn $name() {
                 let (cmd, text) = $value;
                 let mut buffer = crate::at::tests::zeros();
-                assert_eq!(text.len(), cmd.write(&mut buffer));
-                assert_eq!(
-                    atat::heapless::String::from_utf8(buffer)
-                        .unwrap()
-                        .trim_matches(char::from(0)),
-                    text
-                );
+                let written = cmd.write(&mut buffer);
+                assert_eq!(text.len(), written);
+                assert_eq!(core::str::from_utf8(&buffer[..written]).unwrap(), text);
             }
         )*
+        }
+    }
+
+    #[derive(Default)]
+    pub struct MockWriter;
+
+    impl embedded_io_async::ErrorType for MockWriter {
+        type Error = core::convert::Infallible;
+    }
+
+    impl embedded_io_async::Write for MockWriter {
+        async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+            Ok(buf.len())
+        }
+
+        async fn flush(&mut self) -> Result<(), Self::Error> {
+            Ok(())
         }
     }
 
@@ -56,14 +69,33 @@ pub mod tests {
     pub struct ClientMock<'a> {
         pub sent_commands: VecDeque<AString>,
         pub results: VecDeque<Result<&'a [u8], atat::InternalError<'a>>>,
+        writer: MockWriter,
     }
 
     impl atat::asynch::AtatClient for ClientMock<'_> {
+        type Writer = MockWriter;
+
+        fn inner(&mut self) -> &mut Self::Writer {
+            &mut self.writer
+        }
+
+        async fn send_with<Cmd: AtatCmd>(
+            &mut self,
+            _cmd: &Cmd,
+            _write: impl AsyncFnOnce(
+                &mut Self::Writer,
+            ) -> Result<
+                (),
+                <Self::Writer as embedded_io_async::ErrorType>::Error,
+            >,
+        ) -> Result<Cmd::Response, atat::Error> {
+            unimplemented!("send_with is not implemented for ClientMock")
+        }
+
         async fn send<Cmd: AtatCmd>(&mut self, cmd: &Cmd) -> Result<Cmd::Response, atat::Error> {
             let mut buffer = crate::at::tests::zeros();
-            cmd.write(&mut buffer);
-            let tmp = atat::heapless::String::from_utf8(buffer).unwrap();
-            let trimmed = tmp.trim_matches(char::from(0));
+            let written = cmd.write(&mut buffer);
+            let trimmed = core::str::from_utf8(&buffer[..written]).unwrap();
             self.sent_commands.push_back(AString::from(trimmed));
             cmd.parse(self.results.pop_front().expect("missing result"))
         }

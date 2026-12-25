@@ -85,7 +85,7 @@ probe-rs attach --chip RP2040 pico/target/thumbv6m-none-eabi/debug/tATA-pico
 ### RP2040 Hardware Details (`pico/app/src/main.rs`)
 - Pins: LED `PIN_25`, SIM868 PWRKEY `PIN_14`, UART0 TX `PIN_0` / RX `PIN_1`, ADC `PIN_26` + internal temp sensor.
 - Watchdog: 6000 ms timeout, fed every 2000 ms by `watchdog_task`.
-- Known WIP items: placeholder config values (`+36301234567`, `12345`) in `main.rs`, missing persistence layer for `Configuration`/`DeviceStatus`, GPS-to-GSM fallback not yet wired into `Service::refresh`, PWRKEY power-off sequence commented out in `main.rs`, and a copied `millis_to_datetime` helper waiting on `embassy-rp` 0.9 → 0.10.
+- Known WIP items: placeholder config values (`+36301234567`, `12345`) in `main.rs`, missing persistence layer for `Configuration`/`DeviceStatus`, GPS-to-GSM fallback not yet wired into `Service::refresh`, and the PWRKEY power-off sequence commented out in `main.rs`.
 
 ## Secrets & Safety
 - Never commit real phone numbers, SIM PINs, APNs with credentials, `google-services.json`, `api_keys.xml`, or `phonenum.h` (`.gitignore` already ignores `phonenum.h`).

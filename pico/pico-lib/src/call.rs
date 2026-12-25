@@ -38,8 +38,6 @@ pub struct AtDialNumber {
 impl<'a> AtatCmd for AtDialNumber {
     type Response = NoResponse;
 
-    const MAX_LEN: usize = 16;
-
     fn write(&self, buf: &mut [u8]) -> usize {
         let formatted = format!("ATD{},i;\r", self.number);
         let cmd = formatted.as_bytes();
