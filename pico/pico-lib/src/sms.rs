@@ -91,7 +91,6 @@ impl<'a> AtatCmd for AtSMSData {
     const MAX_TIMEOUT_MS: u32 = 60000;
 
     fn write(&self, buf: &mut [u8]) -> usize {
-        // TODO: UCS2HexString could be enchanted with append ctrl+z then AtSMSData would not need custom write/parse.
         let Ok(v) = encode_utf16_hex_string::<640>(self.message.text.as_bytes()) else {
             return 0;
         };
@@ -340,34 +339,6 @@ pub async fn send_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
     .ok();
 }
 
-// TODO, this is just a temporary helper function.
-pub async fn receive_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
-    client: &mut T,
-    pico: &mut U,
-) {
-    for i in 1..100 {
-        pico.sleep(100).await;
-        match send_command_logged(
-            client,
-            &AtReadSMSMessagesWrite {
-                index: i,
-                mode: None,
-            },
-            "AtReadSMSMessagesWrite",
-        )
-        .await
-        {
-            Ok(v) => {
-                info!(
-                    "SMS RESP state={} date={} sender={} message={}",
-                    v.stat, v.date_time, v.sn, v.message
-                );
-            }
-            Err(_) => break,
-        }
-    }
-}
-
 pub async fn read_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
     client: &mut T,
     pico: &mut U,
@@ -460,10 +431,13 @@ pub async fn read_sms_with_mode<T: atat::asynch::AtatClient, U: crate::at::PicoH
                     }
                 };
 
+            let utc_millis = (offset_date_time.unix_timestamp_nanos() / 1_000_000) as i64
+                - (offset_date_time.offset.as_seconds() as i64) * 1_000;
+
             Ok(Sms {
                 stat: v.stat.as_str().parse()?,
                 phone_number: v.sn.text,
-                unix_timestamp_millis: (offset_date_time.unix_timestamp_nanos() / 1_000_000) as i64,
+                unix_timestamp_millis: utc_millis,
                 message: v.message.text,
             })
         }
@@ -721,19 +695,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_receive_sms() {
-        let mut client = crate::at::tests::ClientMock::default();
-        client.results.push_back(Ok("+CMGR: \"REC READ\",\"002B00330036003300300031003200330034003500360037\",\"\",\"26/01/10,17:25:32+04\"\r\n00240074004100540041002F006C006F0063006100740069006F006E002F00310032003300340035".as_bytes()));
-        client.results.push_back(Err(atat::InternalError::Timeout));
-
-        let mut pico = crate::at::tests::PicoMock::default();
-        receive_sms(&mut client, &mut pico).await;
-        assert_eq!(2, client.sent_commands.len());
-        assert_eq!("AT+CMGR=1\r", client.sent_commands.get(0).unwrap());
-        assert_eq!("AT+CMGR=2\r", client.sent_commands.get(1).unwrap());
-    }
-
-    #[tokio::test]
     async fn test_read_sms() {
         let mut client = crate::at::tests::ClientMock::default();
 
@@ -758,7 +719,7 @@ mod tests {
             Sms {
                 stat: SmsStat::ReceivedRead,
                 phone_number: String::try_from("+36301234567").unwrap(),
-                unix_timestamp_millis: 1768065932000, // todo off with 1 hour?
+                unix_timestamp_millis: 1_768_062_332_000, // 2026-01-10T17:25:32+01:00 -> 16:25:32Z
                 message: String::try_from("$tATA/location/12345").unwrap(),
             },
             sms
@@ -772,7 +733,7 @@ mod tests {
             Sms {
                 stat: SmsStat::ReceivedUnread,
                 phone_number: String::try_from("+36301234567").unwrap(),
-                unix_timestamp_millis: 1691336536000, // todo off with 2 hour?
+                unix_timestamp_millis: 1_691_329_336_000, // 2023-08-06T15:42:16+02:00 -> 13:42:16Z
                 message: String::try_from("$tATA/location/12345").unwrap(),
             },
             sms
@@ -804,7 +765,7 @@ mod tests {
             Sms {
                 stat: SmsStat::StoredUnsent,
                 phone_number: String::try_from("+36301234567").unwrap(),
-                unix_timestamp_millis: 1691282536000, // fallbacks to August 6, 2023 12:42:16 AM
+                unix_timestamp_millis: 1_691_275_336_000, // 2023-08-06T00:42:16+02:00 -> 2023-08-05T22:42:16Z
                 message: String::try_from("$tATA/location/12345").unwrap(),
             },
             sms
