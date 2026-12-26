@@ -325,18 +325,19 @@ fun MapScreen(
                             )
                         }
                         val hasPark = selectedDevice?.parkLocation != null
+                        val parkToggleEnabled = canTogglePark(selectedDevice)
                         FilledTonalIconToggleButton(
                             checked = hasPark,
-                            enabled = hasDevice,
+                            enabled = parkToggleEnabled,
                             onCheckedChange = { onTogglePark() },
                         ) {
                             Icon(
                                 imageVector = Icons.Default.LocalParking,
                                 contentDescription = stringResource(R.string.map_parking),
-                                tint = if (hasPark) {
-                                    MaterialTheme.colorScheme.secondary
-                                } else {
-                                    MaterialTheme.colorScheme.outline
+                                tint = when {
+                                    !parkToggleEnabled -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+                                    hasPark -> MaterialTheme.colorScheme.secondary
+                                    else -> MaterialTheme.colorScheme.outline
                                 },
                             )
                         }
@@ -475,6 +476,13 @@ fun MapScreen(
             }
         }
     }
+}
+
+internal fun canTogglePark(device: DeviceState?): Boolean {
+    if (device == null) return false
+    if (device.parkLocation != null) return true
+    val car = device.carLocation ?: return false
+    return !car.isCellEstimate
 }
 
 @Composable

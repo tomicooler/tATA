@@ -4,15 +4,19 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import com.tomicooler.tata.app.data.BeaconDbClient
+import com.tomicooler.tata.app.data.CarState
 import com.tomicooler.tata.app.data.CellLocationResult
 import com.tomicooler.tata.app.data.DeviceConfigState
 import com.tomicooler.tata.app.data.DeviceSaveResult
+import com.tomicooler.tata.app.data.DeviceState
 import com.tomicooler.tata.app.data.INITIAL_PHONE_RADIUS_METERS
 import com.tomicooler.tata.app.data.MAX_DEVICES
+import com.tomicooler.tata.app.data.ParkState
 import com.tomicooler.tata.app.data.PendingConfigChange
 import com.tomicooler.tata.app.data.PhoneLocationProvider
 import com.tomicooler.tata.app.data.TataPreferences
 import com.tomicooler.tata.app.ui.buildConfigUpdate
+import com.tomicooler.tata.app.ui.canTogglePark
 import com.tomicooler.tata.app.ui.sanitizePhoneNumber
 import com.tomicooler.tata.proto.EventType
 import com.tomicooler.tata.proto.carLocation
@@ -378,5 +382,28 @@ class TataPreferencesTest {
         assertNotNull(afterGps)
         assertFalse(afterGps!!.isCellEstimate)
         assertEquals(15f, afterGps.accuracyMeters, 1e-2f)
+    }
+
+    @Test
+    fun canToggleParkRequiresGpsFixOrExistingParkZone() {
+        assertFalse(canTogglePark(null))
+
+        val base = DeviceState(id = "1", name = "Car", pairPhoneNumber = "+36301111111")
+        assertFalse(canTogglePark(base))
+
+        val cellOnly = base.copy(
+            carLocation = CarState(47.5, 19.04, 1500f, 0.8f, 1000L, isCellEstimate = true),
+        )
+        assertFalse(canTogglePark(cellOnly))
+
+        val gpsFix = base.copy(
+            carLocation = CarState(47.5, 19.04, 15f, 0.8f, 1000L, isCellEstimate = false),
+        )
+        assertTrue(canTogglePark(gpsFix))
+
+        val parkedWithCellFallback = cellOnly.copy(
+            parkLocation = ParkState(47.5, 19.04, 150f),
+        )
+        assertTrue(canTogglePark(parkedWithCellFallback))
     }
 }
