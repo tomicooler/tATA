@@ -91,7 +91,7 @@ probe-rs attach --chip RP2040 pico/target/thumbv6m-none-eabi/debug/tATA-pico
 - Pins: LED `PIN_25`, SIM868 PWRKEY `PIN_14`, UART0 TX `PIN_0` / RX `PIN_1`, ADC `PIN_26` + internal temp sensor.
 - Watchdog: 6000 ms timeout, fed every 2000 ms by `watchdog_task`.
 - Board clock (`BoardClock`): `Rtc` (`RTC_IRQ`) on `rp2040`, `AonTimer` (`POWMAN_IRQ_TIMER`) on `rp2350`.
-- Persistent storage: last 64 KiB of flash (`STORAGE` `0x101F0000..0x10200000` in `pico/app/memory-rp2040.x`, `0x103F0000..0x10400000` in `pico/app/memory-rp2350.x`, selected in `pico/app/build.rs`) via `FlashStore` / `sequential-storage` (`MapStorage`, `postcard` versioned records for `Configuration` and `DeviceStatus`). Default config values (`+36301234567`, `12345`, `online`) are written on blank flash and configurable at runtime via `$tATA/config/<password>/...`.
+- Persistent storage: last 64 KiB of flash (`STORAGE` `0x101F0000..0x10200000` in `pico/app/memory-rp2040.x`, `0x103F0000..0x10400000` in `pico/app/memory-rp2350.x`, selected in `pico/app/build.rs`) via `FlashStore` / `sequential-storage` (`MapStorage`, `postcard` versioned records for `Configuration` and `DeviceStatus`). Default config values (empty `phone_number`, `12345`, `online`) are written on blank flash and configurable at runtime via `$tATA/config/<password>/...`. Empty `phone_number` is a valid state (outgoing alerts/calls and auto-answer are skipped until configured).
 
 ## Secrets & Safety
 - Never commit real phone numbers, SIM PINs, APNs with credentials, `google-services.json`, `api_keys.xml`, or `phonenum.h` (`.gitignore` already ignores `phonenum.h`).

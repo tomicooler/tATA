@@ -44,7 +44,7 @@ On first boot (blank flash), tATA saves these default settings:
 
 | SMS key | Description | Default | Valid values |
 | :--- | :--- | :--- | :--- |
-| `phone` | Paired alert/caller phone number | `+36301234567` | `+` (optional) + digits, max 30 chars |
+| `phone` | Paired alert/caller phone number | *(empty)* | Empty (disables outgoing alerts/calls and call auto-answer), or `+` (optional) + digits, max 30 chars |
 | `pass` | Password for all SMS commands | `12345` | Non-empty, no `/`, max 30 chars |
 | `apn` | Cellular APN for GSM location fallback | `online` | Max 50 chars (empty disables GSM fallback) |
 | `dbg` | Send machine SMS on park/update/theft events | `on` | `on` / `off` |
@@ -54,7 +54,7 @@ On first boot (blank flash), tATA saves these default settings:
 | `bootcall` | Call paired phone after boot | `on` | `on` / `off` |
 | `keepsms` | Target number of SMS messages to keep | `20` | `1..=100` |
 
-> Disable the PIN lock on the SIM card before inserting it into the Pico-SIM868.
+> Disable the PIN lock on the SIM card before inserting it into the Pico-SIM868. Leaving `phone` empty is valid: boot calls, theft calls, low-battery/debug alerts, and auto-answering incoming calls stay disabled until an alert phone number is configured, while SMS commands still work and reply to the sender.
 
 ### Changing Configuration via SMS
 
