@@ -313,7 +313,7 @@ pub async fn send_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
     number: &String<30>,
     message: &String<160>,
 ) {
-    send_command_logged(
+    if send_command_logged(
         client,
         &AtSMSSend {
             number: UCS2HexString {
@@ -324,7 +324,10 @@ pub async fn send_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
         "AtSMSSend",
     )
     .await
-    .ok();
+    .is_err()
+    {
+        return;
+    }
     send_command_logged(
         client,
         &AtSMSData {
@@ -609,7 +612,7 @@ mod tests {
     #[tokio::test]
     async fn test_send_sms() {
         let mut client = crate::at::tests::ClientMock::default();
-        client.results.push_back(Ok(">".as_bytes()));
+        client.results.push_back(Ok(b""));
         client.results.push_back(Ok("+CMGS: 1".as_bytes()));
 
         let mut pico = crate::at::tests::PicoMock::default();
@@ -629,6 +632,23 @@ mod tests {
             "00740068006900730020006900730020007400680065002000740065007800740020006D006500730073006100670065\x1a",
             client.sent_commands.get(1).unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn test_send_sms_aborts_data_when_cmgs_prompt_fails() {
+        let mut client = crate::at::tests::ClientMock::default();
+        client.results.push_back(Err(atat::InternalError::Timeout));
+        let mut pico = crate::at::tests::PicoMock::default();
+
+        send_sms(
+            &mut client,
+            &mut pico,
+            &String::<30>::try_from("+36301234567").unwrap(),
+            &String::<160>::try_from("$tATA/location/12345").unwrap(),
+        )
+        .await;
+        assert_eq!(1, client.sent_commands.len());
+        assert!(client.sent_commands[0].starts_with("AT+CMGS="));
     }
 
     #[tokio::test]

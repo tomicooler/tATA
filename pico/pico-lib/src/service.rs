@@ -254,6 +254,9 @@ impl Configuration {
 const FIVE_MINUTES_IN_MILLIS: u64 = 5 * 60 * 1_000;
 const TWENTY_FIVE_MINUTES_IN_MILLIS: u64 = 5 * FIVE_MINUTES_IN_MILLIS;
 const MINIMUM_PARK_LOCATION_ACCURACY_IN_METERS: f64 = 150.0;
+const MAX_PROTO_CELL_TOWERS: usize = 3;
+// Keeps UCS2-hex AtSMSData payloads (`len * 4 + 1`) <= 501 bytes (< 512 B SIM868 UART limit).
+const MAX_PROTO_SMS_CHARS: usize = 125;
 
 impl Service {
     pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
@@ -802,6 +805,7 @@ impl Service {
         let cell_towers = self
             .last_cells
             .iter()
+            .take(MAX_PROTO_CELL_TOWERS)
             .map(|c| CellTower {
                 mcc: c.mcc as u32,
                 mnc: c.mnc as u32,
@@ -851,8 +855,8 @@ impl Service {
             version: PROTOCOL_VERSION,
             payload: Some(Payload::Status(status.clone())),
         };
-        // Trim trailing neighbor cell towers if needed so the encoded SMS always fits in 160 chars.
-        while encode_event(&event).len() > 160 && status.cell_towers.len() > 1 {
+        // Trim trailing neighbor cell towers if needed so the UCS2-hex SMS stays under 512 bytes.
+        while encode_event(&event).len() > MAX_PROTO_SMS_CHARS && status.cell_towers.len() > 1 {
             status.cell_towers.pop();
             event.payload = Some(Payload::Status(status.clone()));
         }
@@ -1366,6 +1370,54 @@ mod tests {
         service.refresh(&mut client, &mut pico, &mut store).await;
         assert!(service.status.location.is_some());
         assert!(service.last_cells.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_send_proto_status_caps_cell_towers_below_ucs2_limit() {
+        use crate::protocol::decode_event;
+
+        let mut service = test_service();
+        service.status.location = Some(Location {
+            latitude: 47.497912,
+            longitude: 19.040235,
+            accuracy: 25.0,
+            unix_timestamp_millis: 1_767_271_200_000,
+        });
+        for i in 0..6u32 {
+            let _ = service.last_cells.push(CellInfo {
+                mcc: 216,
+                mnc: 25,
+                lac: 0x0cef,
+                cell_id: 0x206a + i,
+                signal_dbm: -85 - i as i32,
+            });
+        }
+
+        let mut client = ClientMock::default();
+        push_sms_ok(&mut client);
+        let mut pico = PicoMock::default();
+        let to = String::<30>::try_from("+36301234567").unwrap();
+        service
+            .send_proto_status(&mut client, &mut pico, &to, EventType::Unspecified)
+            .await;
+
+        assert_eq!(client.sent_commands.len(), 2);
+        // UCS2-hex body + Ctrl-Z must stay <= 512 bytes.
+        assert!(
+            client.sent_commands[1].len() <= 512,
+            "AtSMSData len {} exceeds 512",
+            client.sent_commands[1].len()
+        );
+        let hex_body = client.sent_commands[1].strip_suffix('\x1a').unwrap();
+        let decoded_str: String<160> =
+            crate::hexstr::decode_utf16_hex_string(hex_body.as_bytes()).unwrap();
+        let event = decode_event(decoded_str.as_str()).unwrap();
+        let Some(Payload::Status(st)) = event.payload else {
+            panic!("expected Status payload");
+        };
+        assert!(!st.cell_towers.is_empty());
+        assert!(st.cell_towers.len() <= MAX_PROTO_CELL_TOWERS);
+        assert_eq!(st.cell_towers[0].cell_id, 0x206a);
     }
 
     #[tokio::test]
