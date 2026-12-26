@@ -148,7 +148,7 @@ async fn main(spawner: Spawner) {
     let mut store = FlashStore::new(flash);
 
     let default_cfg = Configuration {
-        phone_number: String::try_from("+36301234567").unwrap(),
+        phone_number: String::new(),
         sms_password: String::try_from("12345").unwrap(),
         apn: String::try_from("online").unwrap(),
         service_enabled: true,

@@ -113,7 +113,10 @@ fn parse_on_off(value: &str) -> Result<bool, &'static str> {
 }
 
 fn is_valid_phone(value: &str) -> bool {
-    if value.is_empty() || value.len() > 30 {
+    if value.is_empty() {
+        return true;
+    }
+    if value.len() > 30 {
         return false;
     }
     let digits = value.strip_prefix('+').unwrap_or(value);
@@ -326,7 +329,7 @@ impl Service {
         pico: &mut U,
         phone_number: &String<30>,
     ) {
-        if &self.cfg.phone_number == phone_number {
+        if !self.cfg.phone_number.is_empty() && &self.cfg.phone_number == phone_number {
             pico.sleep(2000).await;
             call::answer_incoming_call(client, pico).await;
             self.active_call_deadline_ms =
@@ -596,7 +599,10 @@ impl Service {
             const BATTERY_LOW: f32 = 0.25;
             const THREE_HOURS: i64 = 3 * 60 * 60 * 1000;
 
-            if self.status.battery < BATTERY_LOW && self.cfg.battery_alerts {
+            if self.status.battery < BATTERY_LOW
+                && self.cfg.battery_alerts
+                && !self.cfg.phone_number.is_empty()
+            {
                 let now = pico.rtc_now_millis();
                 if (now - self.status.last_battery_alert) > THREE_HOURS {
                     self.status.last_battery_alert = now;
@@ -1462,5 +1468,92 @@ mod tests {
                 .iter()
                 .any(|c| c.starts_with("AT+CMGS="))
         );
+    }
+
+    #[tokio::test]
+    async fn test_empty_phone_number_is_valid_state() {
+        use crate::protocol::{TataCommand, encode_command};
+
+        let mut service = test_service();
+        service.cfg.phone_number = String::new();
+        let mut pico = PicoMock {
+            uptime_millis: 4 * 60 * 60 * 1000,
+            ..Default::default()
+        };
+        let mut store = StoreMock::default();
+
+        // Withheld/empty caller ID must hang up, never auto-answer when phone_number is empty.
+        let mut client = ClientMock::default();
+        client.results.push_back(Ok(b""));
+        let empty_caller = String::<30>::new();
+        service
+            .handle_incoming_call(&mut client, &mut pico, &empty_caller)
+            .await;
+        assert!(pico.sleep_calls.is_empty());
+        assert_eq!(client.sent_commands.len(), 1);
+        assert_eq!(client.sent_commands[0], "ATH\r");
+
+        // Low battery must not attempt to send an SMS when phone_number is empty.
+        let mut client = ClientMock::default();
+        client.results.push_back(Ok(b"+CBC: 0,15,3600\r\n"));
+        service
+            .update_battery(&mut client, &mut pico, &mut store)
+            .await;
+        assert_eq!(client.sent_commands.len(), 1);
+        assert_eq!(client.sent_commands[0], "AT+CBC\r");
+        assert_eq!(service.status.last_battery_alert, 0);
+
+        // Boot/theft call and debug SMS must be no-ops when phone_number is empty.
+        let mut client = ClientMock::default();
+        service.call_paired_phone(&mut client, &mut pico).await;
+        service
+            .send_debug_message(&mut client, &mut pico, EventType::ParkingDetected)
+            .await;
+        assert!(client.sent_commands.is_empty());
+
+        // Setting then clearing phone_number via human SMS config is valid.
+        let set_resp = cmgr_response(
+            "REC UNREAD",
+            "+36301234567",
+            "$tATA/config/12345/phone:+36309999999/",
+        );
+        let mut client = ClientMock::default();
+        client.results.push_back(Ok(set_resp.as_bytes()));
+        push_sms_ok(&mut client);
+        push_no_prune(&mut client);
+        service
+            .handle_sms(&mut client, &mut pico, &mut store, 1)
+            .await;
+        assert_eq!(service.cfg.phone_number.as_str(), "+36309999999");
+
+        let clear_resp = cmgr_response("REC UNREAD", "+36301234567", "$tATA/config/12345/phone:/");
+        let mut client = ClientMock::default();
+        client.results.push_back(Ok(clear_resp.as_bytes()));
+        push_sms_ok(&mut client);
+        push_no_prune(&mut client);
+        service
+            .handle_sms(&mut client, &mut pico, &mut store, 2)
+            .await;
+        assert!(service.cfg.phone_number.is_empty());
+
+        // Clearing phone_number via Protobuf SetConfig is also valid.
+        service.cfg.phone_number = String::try_from("+36309999999").unwrap();
+        let clear_proto = encode_command(&TataCommand {
+            version: PROTOCOL_VERSION,
+            password: "12345".to_string(),
+            action: Some(Action::SetConfig(ConfigUpdate {
+                phone_number: Some(alloc::string::String::new()),
+                ..Default::default()
+            })),
+        });
+        let proto_resp = cmgr_response("REC UNREAD", "+36301234567", &clear_proto);
+        let mut client = ClientMock::default();
+        client.results.push_back(Ok(proto_resp.as_bytes()));
+        push_sms_ok(&mut client);
+        push_no_prune(&mut client);
+        service
+            .handle_sms(&mut client, &mut pico, &mut store, 3)
+            .await;
+        assert!(service.cfg.phone_number.is_empty());
     }
 }
