@@ -7,6 +7,8 @@ compile_error!("Features `rp2040` and `rp2350` are mutually exclusive.");
 #[cfg(not(any(feature = "rp2040", feature = "rp2350")))]
 compile_error!("Enable either the `rp2040` or `rp2350` feature.");
 
+mod logger;
+
 use atat::asynch::Client;
 use atat::heapless::String;
 use atat::{AtatIngress, DefaultDigester, Ingress, ResponseSlot, UrcChannel};
@@ -25,7 +27,7 @@ use embassy_rp::gpio::{Level, Output, Pull};
 use embassy_rp::peripherals::POWMAN;
 #[cfg(feature = "rp2040")]
 use embassy_rp::peripherals::RTC;
-use embassy_rp::peripherals::{DMA_CH0, FLASH, UART0};
+use embassy_rp::peripherals::{DMA_CH0, FLASH, UART0, USB};
 #[cfg(feature = "rp2040")]
 use embassy_rp::rtc::{DateTime, DateTimeFilter, DayOfWeek, Rtc};
 use embassy_rp::uart::{self, BufferedInterruptHandler, BufferedUart, BufferedUartRx};
@@ -34,6 +36,7 @@ use embassy_sync::channel::{Channel as SyncChannel, Sender};
 use embassy_sync::pubsub;
 use embassy_time::{Duration, Timer};
 use embedded_alloc::LlffHeap as Heap;
+use panic_probe as _;
 use pico_lib::service::{Configuration, DeviceStatus, Service};
 use pico_lib::store::{
     KEY_CONFIG, KEY_STATUS, MAX_RECORD_SIZE, Store, decode_config, decode_status, encode_config,
@@ -42,7 +45,6 @@ use pico_lib::store::{
 use sequential_storage::cache::{Cache, Uncached};
 use sequential_storage::map::{MapConfig, MapStorage, Value};
 use static_cell::StaticCell;
-use {defmt_rtt as _, panic_probe as _};
 
 use embassy_rp::watchdog::{ResetReason, Watchdog};
 use pico_lib::at;
@@ -80,6 +82,7 @@ bind_interrupts!(struct Irqs {
     #[cfg(feature = "rp2350")]
     POWMAN_IRQ_TIMER => embassy_rp::aon_timer::InterruptHandler;
     DMA_IRQ_0 => embassy_rp::dma::InterruptHandler<DMA_CH0>;
+    USBCTRL_IRQ => embassy_rp::usb::InterruptHandler<USB>;
 });
 
 #[embassy_executor::main]
@@ -92,6 +95,7 @@ async fn main(spawner: Spawner) {
         unsafe { HEAP.init(HEAP_MEM.uninit().as_mut_ptr() as usize, HEAP_SIZE) }
     }
     let p = embassy_rp::init(Default::default());
+    logger::spawn_usb(&spawner, p.USB, Irqs);
 
     Timer::after(Duration::from_secs(2)).await;
     info!("STARTED");
