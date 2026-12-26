@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::service::{Configuration, DeviceStatus};
 
-pub const CONFIG_SCHEMA_VERSION: u8 = 2;
+pub const CONFIG_SCHEMA_VERSION: u8 = 3;
 pub const STATUS_SCHEMA_VERSION: u8 = 1;
 
 pub const KEY_CONFIG: u8 = 0;
@@ -117,7 +117,7 @@ pub mod tests {
             phone_number: String::try_from("+36301234567").unwrap(),
             sms_password: String::try_from("12345").unwrap(),
             service_enabled: true,
-            locator_poll_count: 10,
+            locator_poll_count: 60,
             check_period_seconds: 900,
             call_after_boot: true,
             debug_alerts: true,

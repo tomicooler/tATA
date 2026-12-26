@@ -117,7 +117,7 @@ fun DeviceConfigScreen(
             mutableStateOf(base.locatorPollCount.toString())
         }
         var checkMinutes by remember(deviceId, base.checkPeriodSeconds) {
-            mutableStateOf((base.checkPeriodSeconds / 60).coerceIn(1, 59).toString())
+            mutableStateOf((base.checkPeriodSeconds / 60).coerceIn(1, 1440).toString())
         }
         var keepNSms by remember(deviceId, base.keepNSms) {
             mutableStateOf(base.keepNSms.toString())
@@ -250,7 +250,7 @@ fun DeviceConfigScreen(
                 OutlinedTextField(
                     value = polls,
                     onValueChange = { polls = it },
-                    label = { Text("Polls (1–60)") },
+                    label = { Text("Polls (1–300)") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     singleLine = true,
                     modifier = Modifier.weight(1f),
@@ -258,7 +258,7 @@ fun DeviceConfigScreen(
                 OutlinedTextField(
                     value = checkMinutes,
                     onValueChange = { checkMinutes = it },
-                    label = { Text("Interval min (1–59)") },
+                    label = { Text("Interval min (1–1440)") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     singleLine = true,
                     modifier = Modifier.weight(1f),
@@ -302,12 +302,12 @@ fun DeviceConfigScreen(
                             validationError = "Password must be 1–30 chars and cannot contain '/'"
                         }
 
-                        pollsInt == null || pollsInt !in 1..60 -> {
-                            validationError = "Polls must be between 1 and 60"
+                        pollsInt == null || pollsInt !in 1..300 -> {
+                            validationError = "Polls must be between 1 and 300"
                         }
 
-                        minutesInt == null || minutesInt !in 1..59 -> {
-                            validationError = "Interval must be between 1 and 59 minutes"
+                        minutesInt == null || minutesInt !in 1..1440 -> {
+                            validationError = "Interval must be between 1 and 1440 minutes"
                         }
 
                         keepInt == null || keepInt !in 1..100 -> {

@@ -48,8 +48,8 @@ On first boot (blank flash), tATA saves these default settings:
 | `phone` | Paired alert/caller phone number | *(empty)* | Empty (disables outgoing alerts/calls and call auto-answer), or `+` (optional) + digits, max 30 chars |
 | `pass` | Password for all SMS commands | `12345` | Non-empty, no `/`, max 30 chars |
 | `dbg` | Send machine SMS on park/update/theft events | `on` | `on` / `off` |
-| `polls` | Max GPS polling attempts per refresh | `10` | `1..=60` |
-| `checksecs` | Periodic check interval (seconds) | `900` | `60..=3540` (1–59 minutes) |
+| `polls` | Max GPS polling attempts per refresh (~1 s each) | `60` | `1..=300` |
+| `checksecs` | Periodic check interval (seconds) | `900` | `60..=86400` (1 min – 24 hours) |
 | `bat` | Send low battery SMS alerts (< 25%) | `on` | `on` / `off` |
 | `bootcall` | Call paired phone after boot | `on` | `on` / `off` |
 | `keepsms` | Target number of SMS messages to keep | `20` | `1..=100` |
@@ -133,7 +133,7 @@ $tATA/config/12345/phone:+36309998877/pass:54321/
 ```text
 $tATA/config/54321/dbg:off/polls:15/checksecs:300/bat:off/bootcall:off/keepsms:10
 $tATA/config/54321/phone:/   # clears the alert phone number
-$tATA/config/54321/phone:+36309998877/pass:54321/dbg:on/polls:10/checksecs:900/bat:on/bootcall:on/keepsms:20/
+$tATA/config/54321/phone:+36309998877/pass:54321/dbg:on/polls:60/checksecs:900/bat:on/bootcall:on/keepsms:20/
 ```
 
 **Example confirmation reply:**
@@ -141,7 +141,7 @@ $tATA/config/54321/phone:+36309998877/pass:54321/dbg:on/polls:10/checksecs:900/b
 ```text
 phone:+36309998877
 dbg:on
-polls:10
+polls:60
 checksecs:900
 bat:on
 bootcall:on

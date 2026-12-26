@@ -161,7 +161,7 @@ async fn main(spawner: Spawner) {
         phone_number: String::new(),
         sms_password: String::try_from("12345").unwrap(),
         service_enabled: true,
-        locator_poll_count: 10,
+        locator_poll_count: 60,
         check_period_seconds: 15 * 60,
         call_after_boot: true,
         debug_alerts: true,
@@ -542,6 +542,7 @@ impl Store for FlashStore<'_> {
 #[cfg(feature = "rp2040")]
 struct BoardClock<'a> {
     rtc: Rtc<'a, RTC>,
+    alarm_target_ms: Option<u64>,
 }
 
 #[cfg(feature = "rp2040")]
@@ -563,7 +564,10 @@ impl<'a> BoardClock<'a> {
             // but this may be incorrect (e.g. on century years)
             rtc.set_leap_year_check(false);
         }
-        Self { rtc }
+        Self {
+            rtc,
+            alarm_target_ms: None,
+        }
     }
 
     fn now(&self) -> DateTime {
@@ -575,26 +579,47 @@ impl<'a> BoardClock<'a> {
     }
 
     fn set_time_millis(&mut self, millis: i64) {
+        let old_ms = self.now_millis().max(0) as u64;
+        let new_ms = millis.max(0) as u64;
         self.rtc
-            .set_datetime(DateTime::from_timestamp_millis(millis as u64).unwrap())
+            .set_datetime(DateTime::from_timestamp_millis(new_ms).unwrap())
             .unwrap();
+        if let Some(alarm_ms) = self.alarm_target_ms {
+            let remaining = alarm_ms.saturating_sub(old_ms).max(1000);
+            self.schedule_alarm_at(new_ms.saturating_add(remaining));
+        }
     }
 
     fn schedule_initial_alarm(&mut self) {
-        self.rtc
-            .schedule_alarm(DateTimeFilter::default().second(30));
+        self.schedule_alarm_secs(30);
     }
 
     fn schedule_periodic_alarm(&mut self, check_period_seconds: u32) {
-        let dt = self.now();
-        let check_period_minutes = ((check_period_seconds + 59) / 60).clamp(1, 59) as u8;
+        self.schedule_alarm_secs(check_period_seconds.max(1) as u64);
+    }
+
+    fn schedule_alarm_secs(&mut self, secs: u64) {
+        let target_ms = (self.now_millis().max(0) as u64).saturating_add(secs.saturating_mul(1000));
+        self.schedule_alarm_at(target_ms);
+    }
+
+    fn schedule_alarm_at(&mut self, target_ms: u64) {
+        self.alarm_target_ms = Some(target_ms);
+        let target = DateTime::from_timestamp_millis(target_ms).unwrap();
         self.rtc.schedule_alarm(
-            DateTimeFilter::default().minute((dt.minute + check_period_minutes) % 60),
+            DateTimeFilter::default()
+                .year(target.year)
+                .month(target.month)
+                .day(target.day)
+                .hour(target.hour)
+                .minute(target.minute)
+                .second(target.second),
         );
     }
 
     async fn wait_for_alarm(&mut self) {
         self.rtc.wait_for_alarm().await;
+        self.alarm_target_ms = None;
     }
 }
 

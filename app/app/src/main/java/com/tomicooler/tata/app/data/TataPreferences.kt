@@ -42,7 +42,7 @@ data class ParkState(
 data class DeviceConfigState(
     val phoneNumber: String = "",
     val serviceEnabled: Boolean = true,
-    val locatorPollCount: Int = 10,
+    val locatorPollCount: Int = 60,
     val checkPeriodSeconds: Int = 900,
     val callAfterBoot: Boolean = true,
     val debugAlerts: Boolean = true,
@@ -539,7 +539,7 @@ class TataPreferences internal constructor(
             DeviceConfigState(
                 phoneNumber = prefs[keys.cfgPhone].orEmpty(),
                 serviceEnabled = prefs[keys.cfgService] ?: true,
-                locatorPollCount = prefs[keys.cfgPolls] ?: 10,
+                locatorPollCount = prefs[keys.cfgPolls] ?: 60,
                 checkPeriodSeconds = prefs[keys.cfgCheckSecs] ?: 900,
                 callAfterBoot = prefs[keys.cfgBootCall] ?: true,
                 debugAlerts = prefs[keys.cfgDebugAlerts] ?: true,

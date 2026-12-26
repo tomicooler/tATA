@@ -287,7 +287,7 @@ pub enum FixStatus {
 pub async fn get_gps_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
     client: &mut T,
     pico: &mut U,
-    max_retries: u8,
+    max_retries: u16,
 ) -> Option<location::Location> {
     send_command_logged(
         client,

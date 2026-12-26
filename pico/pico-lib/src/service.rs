@@ -37,8 +37,8 @@ pub struct Configuration {
     // The device wakes up every check_period_seconds and
     // refreshes the device's location, battery, parking state, etc
     pub service_enabled: bool,
-    // How long the to poll for location
-    pub locator_poll_count: u8,
+    // How long to poll for a GPS fix (~1 second per poll)
+    pub locator_poll_count: u16,
     // The period interval to run the service logic
     pub check_period_seconds: u32,
 
@@ -172,16 +172,16 @@ impl Configuration {
     }
 
     fn set_polls(&mut self, polls: u32) -> Result<(), &'static str> {
-        if !(1..=60).contains(&polls) {
-            return Err("polls out of range 1..60");
+        if !(1..=300).contains(&polls) {
+            return Err("polls out of range 1..300");
         }
-        self.locator_poll_count = polls as u8;
+        self.locator_poll_count = polls as u16;
         Ok(())
     }
 
     fn set_check_period_seconds(&mut self, secs: u32) -> Result<(), &'static str> {
-        if !(60..=3540).contains(&secs) {
-            return Err("checksecs out of range 60..3540");
+        if !(60..=86400).contains(&secs) {
+            return Err("checksecs out of range 60..86400");
         }
         self.check_period_seconds = secs;
         Ok(())
@@ -1148,7 +1148,7 @@ mod tests {
         let mut store = StoreMock::default();
 
         // Trailing slash omitted intentionally.
-        let body = "$tATA/config/12345/phone:+36307654321/pass:98765/dbg:off/polls:15/checksecs:300/bat:off/bootcall:off/keepsms:5";
+        let body = "$tATA/config/12345/phone:+36307654321/pass:98765/dbg:off/polls:180/checksecs:10800/bat:off/bootcall:off/keepsms:5";
         let resp = cmgr_response("REC UNREAD", "+36301234567", body);
         let mut client = ClientMock::default();
         client.results.push_back(Ok(resp.as_bytes()));
@@ -1162,14 +1162,14 @@ mod tests {
         assert_eq!(service.cfg.phone_number.as_str(), "+36307654321");
         assert_eq!(service.cfg.sms_password.as_str(), "98765");
         assert!(!service.cfg.debug_alerts);
-        assert_eq!(service.cfg.locator_poll_count, 15);
-        assert_eq!(service.cfg.check_period_seconds, 300);
+        assert_eq!(service.cfg.locator_poll_count, 180);
+        assert_eq!(service.cfg.check_period_seconds, 10800);
         assert!(!service.cfg.battery_alerts);
         assert!(!service.cfg.call_after_boot);
         assert_eq!(service.cfg.keep_n_sms, 5);
         assert_eq!(store.saved_configs.len(), 1);
 
-        let expected_reply = "phone:+36307654321\ndbg:off\npolls:15\nchecksecs:300\nbat:off\nbootcall:off\nkeepsms:5\nservice:on";
+        let expected_reply = "phone:+36307654321\ndbg:off\npolls:180\nchecksecs:10800\nbat:off\nbootcall:off\nkeepsms:5\nservice:on";
         assert!(!expected_reply.contains("98765"));
         let expected_hex: String<640> = encode_utf16_hex_string(expected_reply.as_bytes()).unwrap();
         assert_eq!(
@@ -1197,9 +1197,10 @@ mod tests {
         let mut store = StoreMock::default();
 
         for body in [
-            "$tATA/config/12345/dbg:off/polls:99/",
+            "$tATA/config/12345/dbg:off/polls:301/",
             "$tATA/config/12345/parkdet:off/",
             "$tATA/config/12345/checksecs:10/",
+            "$tATA/config/12345/checksecs:86401/",
             "$tATA/config/12345/phone:abc/",
             "$tATA/config/12345/",
         ] {
@@ -1497,7 +1498,7 @@ mod tests {
             password: "98765".to_string(),
             action: Some(Action::SetConfig(ConfigUpdate {
                 debug_alerts: Some(true),
-                locator_poll_count: Some(99),
+                locator_poll_count: Some(301),
                 ..Default::default()
             })),
         });
