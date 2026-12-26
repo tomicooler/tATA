@@ -11,7 +11,7 @@
 ## Repository Layout
 
 - `pico/Cargo.toml` — Cargo workspace (`resolver = "3"`, members: `app`, `pico-lib`).
-- `pico/app/` (`tATA-pico`) — RP2040/RP2350 firmware binary. Default feature is `rp2040` (`thumbv6m-none-eabi`, configured in `pico/app/.cargo/config.toml`); pass `--target thumbv8m.main-none-eabihf --no-default-features --features rp2350` for Pico 2 (RP2350A). Uses `embassy-rp`, `embassy-executor`, `embassy-time`, `embassy-sync`, `atat`, `defmt`/`defmt-rtt`, `panic-probe`, and a 4 KiB `embedded_alloc::LlffHeap`.
+- `pico/app/` (`tATA-pico`) — RP2040/RP2350 firmware binary. Default feature is `rp2040` (`thumbv6m-none-eabi`, configured in `pico/app/.cargo/config.toml`); pass `--target thumbv8m.main-none-eabihf --no-default-features --features rp2350` for Pico 2 (RP2350A). Uses `embassy-rp`, `embassy-executor`, `embassy-time`, `embassy-sync`, `embassy-usb`, `atat`, `defmt` (dual SEGGER RTT + USB CDC-ACM logger in `pico/app/src/logger.rs`), `panic-probe`, and a 4 KiB `embedded_alloc::LlffHeap`.
 - `pico/pico-lib/` — `#![no_std]` + `extern crate alloc` library containing:
   - `at.rs` — `PicoHW` hardware abstraction trait, `NoResponse`, and test mocks (`ClientMock`, `PicoMock`, `cmd_serialization_tests!`).
   - `urc.rs` — `Urc` enum of all unsolicited result codes.

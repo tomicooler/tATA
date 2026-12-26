@@ -234,9 +234,30 @@ RUST_BACKTRACE=1 cargo test test_call_number -- --nocapture
 cd .. && cargo fmt --check
 ```
 
-Reading the logs:
+### Reading Firmware Logs (RTT + USB CDC)
 
-```shell
-minicom -b 115200 -o -D /dev/serial0 # for uart
-minicom -b 115200 -o -D /dev/ttyACM0 # for usb
-```
+The firmware mirrors all `defmt` log frames simultaneously to **SEGGER RTT** (for `probe-rs`) and a **USB CDC-ACM** serial port (`/dev/ttyACM0` on Linux), so both work out of the box without rebuilding:
+
+- **Via debug probe (SWD / RTT):**
+
+  ```shell
+  cd pico/app
+  probe-rs attach --chip RP2040 ../target/thumbv6m-none-eabi/debug/tATA-pico
+  # or for Pico 2 (RP2350):
+  probe-rs attach --chip RP2350 ../target/thumbv8m.main-none-eabihf/debug/tATA-pico
+  ```
+
+- **Via the Pico's own USB port (no debug probe required):**
+
+  Install `defmt-print` once (`cargo install defmt-print`), plug the Pico directly into USB, and decode `/dev/ttyACM0` against the matching ELF binary:
+
+  ```shell
+  cd pico/app
+  # Pico 1 (RP2040)
+  defmt-print -e ../target/thumbv6m-none-eabi/debug/tATA-pico serial --path /dev/ttyACM0
+
+  # Pico 2 (RP2350)
+  defmt-print -e ../target/thumbv8m.main-none-eabihf/debug/tATA-pico serial --path /dev/ttyACM0
+  ```
+
+> **Hardware tip — Unshielded debug probe vs. GSM antenna:** GSM 900/1800 MHz transmit bursts (during network registration, SMS, GPRS, or voice calls) draw high peak currents and radiate strong RF. If the GSM antenna is placed right next to the Pico or unshielded SWD debug probe jumper wires, RF coupling can cause SWD probe disconnects, spurious resets, or `HardFault` crashes. Keep the GSM antenna physically separated from the Pico and debug wiring — or disconnect the debug probe altogether and read live logs over USB CDC (`/dev/ttyACM0`) instead.
