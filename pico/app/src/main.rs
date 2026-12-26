@@ -43,7 +43,7 @@ use sequential_storage::map::{MapConfig, MapStorage, Value};
 use static_cell::StaticCell;
 use {defmt_rtt as _, panic_probe as _};
 
-use embassy_rp::watchdog::Watchdog;
+use embassy_rp::watchdog::{ResetReason, Watchdog};
 use pico_lib::at;
 use pico_lib::at::PicoHW;
 use pico_lib::urc;
@@ -96,6 +96,7 @@ async fn main(spawner: Spawner) {
     info!("STARTED");
 
     let watchdog = Watchdog::new(p.WATCHDOG);
+    log_reset_reason(&watchdog);
     spawner.spawn(watchdog_task(watchdog).unwrap());
 
     let mut pico = Pico {
@@ -331,6 +332,38 @@ async fn ingress_task(
 ) -> ! {
     info!("INGRESS TASK SPAWNED");
     ingress.read_from(&mut reader).await
+}
+
+fn log_reset_reason(watchdog: &Watchdog) {
+    let wdog = match watchdog.reset_reason() {
+        Some(ResetReason::TimedOut) => "TimedOut",
+        Some(ResetReason::Forced) => "Forced",
+        None => "None",
+    };
+    #[cfg(feature = "rp2040")]
+    {
+        let r = embassy_rp::pac::VREG_AND_CHIP_RESET.chip_reset().read();
+        info!(
+            "RESET REASON: watchdog={} had_por={} had_run={} had_psm_restart={}",
+            wdog,
+            r.had_por(),
+            r.had_run(),
+            r.had_psm_restart(),
+        );
+    }
+    #[cfg(feature = "rp2350")]
+    {
+        let r = embassy_rp::pac::POWMAN.chip_reset().read();
+        info!(
+            "RESET REASON: watchdog={} had_por={} had_bor={} had_run_low={} had_dp_reset_req={} had_glitch_detect={}",
+            wdog,
+            r.had_por(),
+            r.had_bor(),
+            r.had_run_low(),
+            r.had_dp_reset_req(),
+            r.had_glitch_detect(),
+        );
+    }
 }
 
 #[embassy_executor::task]
