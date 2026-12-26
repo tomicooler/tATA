@@ -5,10 +5,106 @@ use core::num::ParseIntError;
 use core::str::Utf8Error;
 
 use alloc::collections::vec_deque::VecDeque;
+use alloc::format;
 use alloc::string::String;
+use fasttime::{Date, DateTime, OffsetDateTime, Time, UtcOffset};
 use libm::{asin, cos, pow, sin, sqrt};
 
 use crate::location::Location;
+
+/// Minimum Unix timestamp in milliseconds considered a validly synced RTC clock
+/// (`2024-01-01T00:00:00Z`). Unsynced RP2040/RP2350 (year 2000) and SIM868 (year 2004)
+/// clocks fall well below this threshold.
+pub const MIN_VALID_UNIX_MILLIS: i64 = 1_704_067_200_000;
+
+pub fn is_valid_unix_millis(unix_millis: i64) -> bool {
+    unix_millis >= MIN_VALID_UNIX_MILLIS
+}
+
+/// Parses a SIM800/SIM868 GSM timestamp (`"yy/MM/dd,hh:mm:ss±zz"`, where `zz` is quarter-hours
+/// offset from UTC, e.g. `"26/01/10,17:25:32+04"`) into UTC Unix milliseconds.
+pub fn parse_gsm_timestamp_millis(raw: &str) -> Option<i64> {
+    let s = raw.trim().trim_matches('"');
+    if !s.is_ascii() || s.len() != 20 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[2] != b'/'
+        || bytes[5] != b'/'
+        || bytes[8] != b','
+        || bytes[11] != b':'
+        || bytes[14] != b':'
+    {
+        return None;
+    }
+
+    let year: i32 = s[0..2].parse().ok()?;
+    let month: u8 = s[3..5].parse().ok()?;
+    let day: u8 = s[6..8].parse().ok()?;
+    let hour: u8 = s[9..11].parse().ok()?;
+    let minute: u8 = s[12..14].parse().ok()?;
+    let second: u8 = s[15..17].parse().ok()?;
+    let sign = match bytes[17] {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let tz_quarters: i32 = s[18..20].parse().ok()?;
+
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+        || tz_quarters > 56
+    {
+        return None;
+    }
+
+    let utc_offset_seconds = sign * tz_quarters * 15 * 60;
+    let utc_offset = UtcOffset::from_seconds(utc_offset_seconds).ok()?;
+    let offset_dt = OffsetDateTime {
+        utc: DateTime {
+            date: Date {
+                year: 2000 + year,
+                month,
+                day,
+            },
+            time: Time {
+                hour,
+                minute,
+                second,
+                nanosecond: 0,
+            },
+        },
+        offset: utc_offset,
+    };
+
+    Some(
+        (offset_dt.unix_timestamp_nanos() / 1_000_000) as i64
+            - (offset_dt.offset.as_seconds() as i64) * 1_000,
+    )
+}
+
+/// Formats a UTC Unix millisecond timestamp as a SIM800/SIM868 `AT+CCLK` value
+/// (`"yy/MM/dd,hh:mm:ss+00"`). Returns `None` if outside years `2000..=2099`.
+pub fn format_gsm_utc_timestamp(unix_millis: i64) -> Option<atat::heapless::String<20>> {
+    let secs = unix_millis.div_euclid(1000);
+    let dt = DateTime::from_unix_timestamp(secs, 0).ok()?;
+    if !(2000..=2099).contains(&dt.date.year) {
+        return None;
+    }
+    let formatted = format!(
+        "{:02}/{:02}/{:02},{:02}:{:02}:{:02}+00",
+        dt.date.year - 2000,
+        dt.date.month,
+        dt.date.day,
+        dt.time.hour,
+        dt.time.minute,
+        dt.time.second,
+    );
+    atat::heapless::String::<20>::try_from(formatted.as_str()).ok()
+}
 
 // https://stackoverflow.com/questions/27928/calculate-distance-between-two-latitude-longitude-points-haversine-formula
 pub fn get_distance_in_meters(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
@@ -140,5 +236,30 @@ mod tests {
         assert_eq!(truncate_to_heapless::<2>("aéb").as_str(), "a");
         assert_eq!(truncate_to_heapless::<3>("aéb").as_str(), "aé");
         assert_eq!(truncate_to_heapless::<4>("aéb").as_str(), "aéb");
+    }
+
+    #[test]
+    fn test_parse_and_format_gsm_timestamp() {
+        // 2026-01-10T17:25:32+01:00 -> 2026-01-10T16:25:32Z
+        let ms = parse_gsm_timestamp_millis("26/01/10,17:25:32+04").unwrap();
+        assert_eq!(ms, 1_768_062_332_000);
+        assert!(is_valid_unix_millis(ms));
+        assert_eq!(
+            format_gsm_utc_timestamp(ms).unwrap().as_str(),
+            "26/01/10,16:25:32+00"
+        );
+
+        // Quoted with negative offset: 2026-01-10T11:25:32-05:00 -> 2026-01-10T16:25:32Z
+        assert_eq!(
+            parse_gsm_timestamp_millis("\"26/01/10,11:25:32-20\"").unwrap(),
+            1_768_062_332_000
+        );
+
+        // Unsynced SIM868 default clock (year 2004) parses, but is not a valid synced time.
+        let unsynced = parse_gsm_timestamp_millis("04/01/01,00:00:10+00").unwrap();
+        assert!(!is_valid_unix_millis(unsynced));
+
+        assert!(parse_gsm_timestamp_millis("").is_none());
+        assert!(parse_gsm_timestamp_millis("26/13/01,00:00:00+00").is_none());
     }
 }

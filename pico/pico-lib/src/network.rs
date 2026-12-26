@@ -182,6 +182,82 @@ pub enum SlowClockMode {
     EnableSlowClockAuto = 2,
 }
 
+// 6.2.12 AT+CLTS Get Local Timestamp (NITZ network clock sync)
+// AT+CLTS? -> +CLTS: <mode>
+#[derive(Clone, Debug, Format, AtatCmd)]
+#[at_cmd("+CLTS?", LocalTimestampResponse)]
+pub struct AtLocalTimestampRead;
+
+#[derive(Debug, Format, Clone, AtatResp, PartialEq, Default)]
+pub struct LocalTimestampResponse {
+    #[at_arg(position = 0)]
+    pub mode: u8,
+}
+
+// AT+CLTS=<mode>
+#[derive(Clone, Debug, Format, AtatCmd)]
+#[at_cmd("+CLTS", NoResponse)]
+pub struct AtLocalTimestampWrite {
+    pub mode: u8,
+}
+
+// 2.2.35 AT&W Store Active Profile (persists AT+CLTS=1 in SIM868 NVRAM)
+#[derive(Clone, Debug, Format, AtatCmd)]
+#[at_cmd("AT&W", NoResponse, cmd_prefix = "")]
+pub struct AtStoreProfileExecute;
+
+// 3.2.43 AT+CCLK Clock
+// AT+CCLK? -> +CCLK: "<yy/MM/dd,hh:mm:ss±zz>"
+#[derive(Clone, Debug, Format, AtatCmd)]
+#[at_cmd("+CCLK?", ClockResponse)]
+pub struct AtClockRead;
+
+#[derive(Debug, Format, Clone, AtatResp, PartialEq, Default)]
+pub struct ClockResponse {
+    #[at_arg(position = 0)]
+    pub time: String<32>,
+}
+
+// AT+CCLK="<yy/MM/dd,hh:mm:ss±zz>"
+#[derive(Clone, Debug, Format, AtatCmd)]
+#[at_cmd("+CCLK", NoResponse)]
+pub struct AtClockWrite {
+    pub time: String<20>,
+}
+
+/// Reads the SIM868 internal clock (`AT+CCLK?`, populated by NITZ when `AT+CLTS=1` or by an
+/// earlier `set_modem_clock_utc` call) and returns UTC Unix milliseconds if validly synced.
+pub async fn get_network_unix_timestamp_millis<
+    T: atat::asynch::AtatClient,
+    U: crate::at::PicoHW,
+>(
+    client: &mut T,
+    _pico: &mut U,
+) -> Option<i64> {
+    let resp = send_command_logged(client, &AtClockRead, "AtClockRead")
+        .await
+        .ok()?;
+    let ms = crate::utils::parse_gsm_timestamp_millis(resp.time.as_str())?;
+    if crate::utils::is_valid_unix_millis(ms) {
+        Some(ms)
+    } else {
+        None
+    }
+}
+
+/// Writes a valid UTC timestamp into the SIM868's battery-backed RTC (`AT+CCLK`) so it survives
+/// warm Pico reboots even if the carrier does not broadcast NITZ.
+pub async fn set_modem_clock_utc<T: atat::asynch::AtatClient>(client: &mut T, unix_millis: i64) {
+    if !crate::utils::is_valid_unix_millis(unix_millis) {
+        return;
+    }
+    if let Some(time) = crate::utils::format_gsm_utc_timestamp(unix_millis) {
+        send_command_logged(client, &AtClockWrite { time }, "AtClockWrite")
+            .await
+            .ok();
+    }
+}
+
 #[cfg(test)]
 extern crate std;
 
@@ -306,6 +382,24 @@ pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(client: &mu
         .await
         {
             info!("  {:?}", v);
+        }
+
+        // Enable NITZ network time sync (AT+CLTS=1) and persist to SIM868 NVRAM once so
+        // future cold boots automatically sync the modem RTC upon network registration.
+        if let Ok(v) =
+            send_command_logged(client, &AtLocalTimestampRead, "AtLocalTimestampRead").await
+            && v.mode == 0
+            && send_command_logged(
+                client,
+                &AtLocalTimestampWrite { mode: 1 },
+                "AtLocalTimestampWrite ON",
+            )
+            .await
+            .is_ok()
+        {
+            send_command_logged(client, &AtStoreProfileExecute, "AtStoreProfileExecute")
+                .await
+                .ok();
         }
 
         // 3. Wait for SIM readiness before polling network registration.
@@ -450,6 +544,28 @@ mod tests {
         test_configure_slow_clock_read: (
             AtConfigureSlowClockRead,
             "AT+CSCLK?\r",
+        ),
+        test_local_timestamp_read: (
+            AtLocalTimestampRead,
+            "AT+CLTS?\r",
+        ),
+        test_local_timestamp_write: (
+            AtLocalTimestampWrite { mode: 1 },
+            "AT+CLTS=1\r",
+        ),
+        test_store_profile_execute: (
+            AtStoreProfileExecute,
+            "AT&W\r",
+        ),
+        test_clock_read: (
+            AtClockRead,
+            "AT+CCLK?\r",
+        ),
+        test_clock_write: (
+            AtClockWrite {
+                time: String::<20>::try_from("26/01/10,16:25:32+00").unwrap(),
+            },
+            "AT+CCLK=\"26/01/10,16:25:32+00\"\r",
         ),
     }
 
@@ -607,6 +723,9 @@ mod tests {
         client.results.push_back(Ok(b"0")); // AT+CFUN? minimum
         client.results.push_back(Ok(b"")); // AT+CFUN=1
         client.results.push_back(Ok(b"0")); // AT+CSCLK?
+        client.results.push_back(Ok(b"0")); // AT+CLTS? -> disabled, so enable + save
+        client.results.push_back(Ok(b"")); // AT+CLTS=1
+        client.results.push_back(Ok(b"")); // AT&W
         client.results.push_back(Ok(b"READY")); // AT+CPIN?
         client.results.push_back(Ok(b"0,2")); // AT+CREG? Searching
         client.results.push_back(Ok(b"0,1")); // AT+CREG? Registered
@@ -638,6 +757,9 @@ mod tests {
                 "AT+CFUN?\r",
                 "AT+CFUN=1\r",
                 "AT+CSCLK?\r",
+                "AT+CLTS?\r",
+                "AT+CLTS=1\r",
+                "AT&W\r",
                 "AT+CPIN?\r",
                 "AT+CREG?\r",
                 "AT+CREG?\r",
@@ -663,6 +785,7 @@ mod tests {
         client.results.push_back(Ok(b"")); // AT+IPR=115200
         client.results.push_back(Ok(b"1")); // AT+CFUN? full
         client.results.push_back(Ok(b"0")); // AT+CSCLK?
+        client.results.push_back(Ok(b"1")); // AT+CLTS? already enabled
         client.results.push_back(Ok(b"READY")); // AT+CPIN?
         client.results.push_back(Ok(b"0,5")); // AT+CREG? RegisteredRoaming
         client.results.push_back(Ok(b"25,0")); // AT+CSQ
@@ -674,5 +797,34 @@ mod tests {
         assert_eq!(0, pico.power_on_calls);
         assert_eq!(0, pico.power_off_calls);
         assert!(client.sent_commands.iter().any(|c| c == "AT+CFUN=1,1\r"));
+        assert!(!client.sent_commands.iter().any(|c| c == "AT+CLTS=1\r"));
+    }
+
+    #[tokio::test]
+    async fn test_get_and_set_network_clock() {
+        let mut client = crate::at::tests::ClientMock::default();
+        client
+            .results
+            .push_back(Ok(b"+CCLK: \"26/01/10,17:25:32+04\"\r\n"));
+        client
+            .results
+            .push_back(Ok(b"+CCLK: \"04/01/01,00:00:10+00\"\r\n"));
+        client.results.push_back(Ok(b"")); // AT+CCLK write
+        let mut pico = crate::at::tests::PicoMock::default();
+
+        assert_eq!(
+            get_network_unix_timestamp_millis(&mut client, &mut pico).await,
+            Some(1_768_062_332_000)
+        );
+        assert_eq!(
+            get_network_unix_timestamp_millis(&mut client, &mut pico).await,
+            None
+        );
+
+        set_modem_clock_utc(&mut client, 1_768_062_332_000).await;
+        assert_eq!(
+            client.sent_commands.back().unwrap(),
+            "AT+CCLK=\"26/01/10,16:25:32+00\"\r"
+        );
     }
 }
