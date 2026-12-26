@@ -316,7 +316,6 @@ fun DeviceConfigScreen(
 
                         else -> {
                             val update = buildConfigUpdate(
-                                existing = device.deviceConfig,
                                 trimmedPhone = trimmedPhone,
                                 newPassword = newPassword,
                                 polls = pollsInt,
@@ -327,10 +326,6 @@ fun DeviceConfigScreen(
                                 detectParking = detectParking,
                                 keepNSms = keepInt,
                             )
-                            if (update.serializedSize == 0) {
-                                validationError = "No configuration changes to send"
-                                return@Button
-                            }
                             onSaveConfig(
                                 deviceId,
                                 update,
@@ -368,7 +363,6 @@ private fun ConfigToggleRow(
 }
 
 internal fun buildConfigUpdate(
-    existing: DeviceConfigState?,
     trimmedPhone: String,
     newPassword: String,
     polls: Int,
@@ -379,31 +373,15 @@ internal fun buildConfigUpdate(
     detectParking: Boolean,
     keepNSms: Int,
 ): ConfigUpdate = configUpdate {
-    if (existing == null || trimmedPhone != existing.phoneNumber) {
-        this.phoneNumber = trimmedPhone
-    }
+    this.phoneNumber = trimmedPhone
     if (newPassword.isNotEmpty()) {
         this.smsPassword = newPassword
     }
-    if (existing == null || polls != existing.locatorPollCount) {
-        this.locatorPollCount = polls
-    }
-    if (existing == null || checkPeriodSeconds != existing.checkPeriodSeconds) {
-        this.checkPeriodSeconds = checkPeriodSeconds
-    }
-    if (existing == null || debugAlerts != existing.debugAlerts) {
-        this.debugAlerts = debugAlerts
-    }
-    if (existing == null || batteryAlerts != existing.batteryAlerts) {
-        this.batteryAlerts = batteryAlerts
-    }
-    if (existing == null || callAfterBoot != existing.callAfterBoot) {
-        this.callAfterBoot = callAfterBoot
-    }
-    if (existing == null || detectParking != existing.detectParking) {
-        this.detectParking = detectParking
-    }
-    if (existing == null || keepNSms != existing.keepNSms) {
-        this.keepNSms = keepNSms
-    }
+    this.locatorPollCount = polls
+    this.checkPeriodSeconds = checkPeriodSeconds
+    this.debugAlerts = debugAlerts
+    this.batteryAlerts = batteryAlerts
+    this.callAfterBoot = callAfterBoot
+    this.detectParking = detectParking
+    this.keepNSms = keepNSms
 }

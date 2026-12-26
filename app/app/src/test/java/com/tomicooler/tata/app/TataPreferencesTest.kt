@@ -260,9 +260,8 @@ class TataPreferencesTest {
     }
 
     @Test
-    fun buildConfigUpdateIncludesOnlyChangedFields() {
-        val loadedSame = buildConfigUpdate(
-            existing = DeviceConfigState(phoneNumber = "+36301234567"),
+    fun buildConfigUpdateAlwaysIncludesShownFieldsAndOptionalPassword() {
+        val withoutPassword = buildConfigUpdate(
             trimmedPhone = "+36301234567",
             newPassword = "",
             polls = 10,
@@ -273,24 +272,37 @@ class TataPreferencesTest {
             detectParking = true,
             keepNSms = 20,
         )
-        assertEquals(0, loadedSame.serializedSize)
+        assertTrue(withoutPassword.hasPhoneNumber())
+        assertEquals("+36301234567", withoutPassword.phoneNumber)
+        assertFalse(withoutPassword.hasSmsPassword())
+        assertTrue(withoutPassword.hasLocatorPollCount())
+        assertEquals(10, withoutPassword.locatorPollCount)
+        assertTrue(withoutPassword.hasCheckPeriodSeconds())
+        assertEquals(900, withoutPassword.checkPeriodSeconds)
+        assertTrue(withoutPassword.hasDebugAlerts())
+        assertTrue(withoutPassword.hasBatteryAlerts())
+        assertTrue(withoutPassword.hasCallAfterBoot())
+        assertTrue(withoutPassword.hasDetectParking())
+        assertTrue(withoutPassword.hasKeepNSms())
+        assertEquals(20, withoutPassword.keepNSms)
 
-        val changed = buildConfigUpdate(
-            existing = DeviceConfigState(phoneNumber = "+36301234567"),
-            trimmedPhone = "+36309999999",
+        val withPassword = buildConfigUpdate(
+            trimmedPhone = "",
             newPassword = "54321",
             polls = 15,
-            checkPeriodSeconds = 900,
-            debugAlerts = true,
-            batteryAlerts = true,
-            callAfterBoot = true,
-            detectParking = true,
-            keepNSms = 20,
+            checkPeriodSeconds = 300,
+            debugAlerts = false,
+            batteryAlerts = false,
+            callAfterBoot = false,
+            detectParking = false,
+            keepNSms = 5,
         )
-        assertEquals("+36309999999", changed.phoneNumber)
-        assertEquals("54321", changed.smsPassword)
-        assertEquals(15, changed.locatorPollCount)
-        assertFalse(changed.hasCheckPeriodSeconds())
+        assertTrue(withPassword.hasPhoneNumber())
+        assertEquals("", withPassword.phoneNumber)
+        assertTrue(withPassword.hasSmsPassword())
+        assertEquals("54321", withPassword.smsPassword)
+        assertEquals(15, withPassword.locatorPollCount)
+        assertEquals(300, withPassword.checkPeriodSeconds)
     }
 
     @Test
