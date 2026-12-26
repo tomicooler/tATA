@@ -17,7 +17,9 @@ use crate::protocol::{
 };
 use crate::sms::{SmsStat, read_sms, send_sms};
 use crate::store::Store;
-use crate::utils::{get_distance_in_meters, is_distance_big_enough, truncate_to_heapless};
+use crate::utils::{
+    get_distance_in_meters, is_distance_big_enough, is_valid_unix_millis, truncate_to_heapless,
+};
 use crate::{battery, call, gps, gsm, network, sms};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -292,9 +294,14 @@ impl Service {
         sms::prune_old_sms(client, pico, self.cfg.keep_n_sms).await;
         info!("Service: init rtc time");
         let now = gps::get_gps_unix_timestamp_millis(client, pico, 30).await;
-        if now > 0 {
+        if is_valid_unix_millis(now) {
             pico.set_rtc_time(now);
-            info!("Service: init rtc time succeeded");
+            network::set_modem_clock_utc(client, now).await;
+            info!("Service: init rtc time succeeded (GPS)");
+        } else if let Some(net_now) = network::get_network_unix_timestamp_millis(client, pico).await
+        {
+            pico.set_rtc_time(net_now);
+            info!("Service: init rtc time succeeded (cellular clock)");
         } else {
             info!("Service: init rtc time failed");
         }
@@ -348,6 +355,18 @@ impl Service {
     ) {
         if let Ok(sms) = read_sms(client, pico, index).await {
             if sms.stat == SmsStat::ReceivedUnread {
+                // Fallback RTC sync from carrier SMSC timestamp when board clock is not yet synced.
+                let old_now = pico.rtc_now_millis();
+                if !is_valid_unix_millis(old_now) && is_valid_unix_millis(sms.unix_timestamp_millis)
+                {
+                    let delta = sms.unix_timestamp_millis - old_now;
+                    pico.set_rtc_time(sms.unix_timestamp_millis);
+                    if let Some(deadline) = self.active_call_deadline_ms.as_mut() {
+                        *deadline += delta;
+                    }
+                    info!("Service: synced RTC from incoming SMS timestamp");
+                }
+
                 let mut parts = sms.message.trim().split('/');
                 let (Some(prefix), Some(command)) = (parts.next(), parts.next()) else {
                     return;
@@ -593,7 +612,9 @@ impl Service {
                 && !self.cfg.phone_number.is_empty()
             {
                 let now = pico.rtc_now_millis();
-                if (now - self.status.last_battery_alert) > THREE_HOURS {
+                if !is_valid_unix_millis(now) {
+                    info!("Service: skipping battery alert because RTC time is not synced");
+                } else if (now - self.status.last_battery_alert) > THREE_HOURS {
                     self.status.last_battery_alert = now;
                     let message = format!("Battery alert {:.2} %!", self.status.battery * 100.0);
                     send_sms(
@@ -968,19 +989,34 @@ mod tests {
         let mut service = test_service();
         let mut client = ClientMock::default();
         let mut pico = PicoMock {
-            uptime_millis: 4 * 60 * 60 * 1000,
+            uptime_millis: 946_684_800_000, // 2000-01-01 (unsynced RTC)
             ..Default::default()
         };
+        let mut store = StoreMock::default();
 
+        // Low battery with unsynced RTC must NOT send an alert (prevents reboot-loop SMS spam)
+        // and must NOT overwrite `last_battery_alert`.
+        client.results.push_back(Ok(b"+CBC: 0,20,3700\r\n"));
+        service
+            .update_battery(&mut client, &mut pico, &mut store)
+            .await;
+        assert!((service.status.battery - 0.20).abs() < 1e-6);
+        assert_eq!(service.status.last_battery_alert, 0);
+        assert_eq!(client.sent_commands.len(), 1);
+        assert_eq!(client.sent_commands[0], "AT+CBC\r");
+
+        // Once RTC is validly synced, low battery sends the alert and records timestamp.
+        client.sent_commands.clear();
+        pico.uptime_millis = 1_767_271_200_000; // 2026-01-01
         client.results.push_back(Ok(b"+CBC: 0,20,3700\r\n"));
         push_sms_ok(&mut client);
-        let mut store = StoreMock::default();
         service
             .update_battery(&mut client, &mut pico, &mut store)
             .await;
 
         assert!((service.status.battery - 0.20).abs() < 1e-6);
-        assert_eq!(store.saved_statuses.len(), 1);
+        assert_eq!(service.status.last_battery_alert, 1_767_271_200_000);
+        assert_eq!(store.saved_statuses.len(), 2);
         assert_eq!(client.sent_commands.len(), 3);
         let expected_body: String<640> =
             encode_utf16_hex_string(b"Battery alert 20.00 %!").unwrap();
@@ -1000,6 +1036,29 @@ mod tests {
         assert!((service.status.battery - 0.15).abs() < 1e-6);
         assert_eq!(client.sent_commands.len(), 1);
         assert_eq!(client.sent_commands[0], "AT+CBC\r");
+    }
+
+    #[tokio::test]
+    async fn test_handle_sms_syncs_unsynced_rtc_from_smsc_timestamp() {
+        let mut service = test_service();
+        let mut pico = PicoMock {
+            uptime_millis: 946_684_800_000, // 2000-01-01 (unsynced)
+            ..Default::default()
+        };
+        let mut store = StoreMock::default();
+
+        let resp = cmgr_response("REC UNREAD", "+36301234567", "$tATA/service off/12345");
+        let mut client = ClientMock::default();
+        client.results.push_back(Ok(resp.as_bytes()));
+        push_no_prune(&mut client);
+
+        service
+            .handle_sms(&mut client, &mut pico, &mut store, 1)
+            .await;
+
+        // cmgr_response uses "26/01/10,17:25:32+04" -> 2026-01-10T16:25:32Z
+        assert_eq!(pico.uptime_millis, 1_768_062_332_000);
+        assert!(!service.cfg.service_enabled);
     }
 
     #[tokio::test]

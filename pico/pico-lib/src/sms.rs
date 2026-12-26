@@ -365,74 +365,11 @@ pub async fn read_sms_with_mode<T: atat::asynch::AtatClient, U: crate::at::PicoH
                 "SMS RESP state={} date={} sender={} message={}",
                 v.stat, v.date_time, v.sn, v.message
             );
-            // Time zone is given in quarters of an hour.
-            // Hungary is UTC+1 in Winter == 04
-            // Hungary is UTC+2 in Summer == 08
-            // 23/08/06,15:42:16+08
-            // 26/01/10,17:25:32+04
-            let datetime = v.date_time.as_str();
-            let offset_date_time =
-                if datetime.is_ascii() && datetime.len() == "26/01/10,17:25:32+04".len() {
-                    let (year, rest) = datetime.split_at(2);
-                    let (_, rest) = rest.split_at(1); // /
-                    let (month, rest) = rest.split_at(2);
-                    let (_, rest) = rest.split_at(1); // /
-                    let (day, rest) = rest.split_at(2);
-                    let (_, rest) = rest.split_at(1); // ,
-                    let (hour, rest) = rest.split_at(2);
-                    let (_, rest) = rest.split_at(1); // :
-                    let (minute, rest) = rest.split_at(2);
-                    let (_, rest) = rest.split_at(1); // :
-                    let (second, rest) = rest.split_at(2);
-                    let (sign, time_zone) = rest.split_at(1); // +/-
-
-                    let mut utc_offset_seconds: i32 = time_zone.parse().unwrap_or_default();
-                    utc_offset_seconds *= 15; // quarter of an hour
-                    utc_offset_seconds *= 60; // to second
-                    if sign == "-" {
-                        utc_offset_seconds *= -1;
-                    }
-
-                    let utc_offset = fasttime::UtcOffset::from_seconds(utc_offset_seconds)
-                        .unwrap_or(fasttime::UtcOffset::from_seconds(0).unwrap());
-
-                    fasttime::OffsetDateTime {
-                        utc: fasttime::DateTime {
-                            date: fasttime::Date {
-                                year: 2000 + year.parse::<i32>().unwrap_or_default(),
-                                month: month.parse().unwrap_or_default(),
-                                day: day.parse().unwrap_or_default(),
-                            },
-                            time: fasttime::Time {
-                                hour: hour.parse().unwrap_or_default(),
-                                minute: minute.parse().unwrap_or_default(),
-                                second: second.parse().unwrap_or_default(),
-                                nanosecond: 0,
-                            },
-                        },
-                        offset: utc_offset,
-                    }
-                } else {
-                    fasttime::OffsetDateTime {
-                        utc: fasttime::DateTime {
-                            date: fasttime::Date {
-                                year: 2000,
-                                month: 1,
-                                day: 1,
-                            },
-                            time: fasttime::Time {
-                                hour: 0,
-                                minute: 0,
-                                second: 0,
-                                nanosecond: 0,
-                            },
-                        },
-                        offset: fasttime::UtcOffset::from_seconds(0).unwrap(),
-                    }
-                };
-
-            let utc_millis = (offset_date_time.unix_timestamp_nanos() / 1_000_000) as i64
-                - (offset_date_time.offset.as_seconds() as i64) * 1_000;
+            // Time zone is given in quarters of an hour (e.g. Hungary: +04 winter, +08 summer).
+            // Fall back to 2000-01-01T00:00:00Z if the SMSC timestamp is absent/unparseable.
+            const DEFAULT_SMS_EPOCH_MILLIS: i64 = 946_684_800_000;
+            let utc_millis = crate::utils::parse_gsm_timestamp_millis(v.date_time.as_str())
+                .unwrap_or(DEFAULT_SMS_EPOCH_MILLIS);
 
             Ok(Sms {
                 stat: v.stat.as_str().parse()?,
@@ -765,7 +702,7 @@ mod tests {
             Sms {
                 stat: SmsStat::StoredUnsent,
                 phone_number: String::try_from("+36301234567").unwrap(),
-                unix_timestamp_millis: 1_691_275_336_000, // 2023-08-06T00:42:16+02:00 -> 2023-08-05T22:42:16Z
+                unix_timestamp_millis: 946684800000, // invalid hour "xx" defaults to 2000-01-01T00:00Z
                 message: String::try_from("$tATA/location/12345").unwrap(),
             },
             sms

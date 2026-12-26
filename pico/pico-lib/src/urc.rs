@@ -64,6 +64,15 @@ pub enum Urc {
     ClipUrc(ClipUrc),
     #[at_urc("+CMTI")]
     NewMessageIndicationUrc(NewMessageIndicationUrc),
+    // 6.2.12 AT+CLTS=1 NITZ network time / identity URCs
+    #[at_urc("*PSNWID")]
+    Psnwid,
+    #[at_urc("*PSUTTZ")]
+    Psuttz,
+    #[at_urc("+CTZV")]
+    Ctzv,
+    #[at_urc("DST")]
+    Dst,
 }
 
 #[cfg(test)]
@@ -88,5 +97,20 @@ mod tests {
         assert!(
             <Urc as Parser>::parse(b"\r\n+CLIP: \"+36301234567\",145,\"\",0,\"\",0\r\n").is_ok()
         );
+    }
+
+    #[test]
+    fn test_nitz_clts_urcs_parse() {
+        use atat::AtatUrc;
+
+        for raw in [
+            b"\r\n*PSNWID: \"216\",\"30\",\"Telekom HU\",0,\"Telekom\",0\r\n".as_slice(),
+            b"\r\n*PSUTTZ: 2026,12,26,12,0,0,\"+04\",0\r\n".as_slice(),
+            b"\r\n+CTZV: \"+04\"\r\n".as_slice(),
+            b"\r\nDST: 0\r\n".as_slice(),
+        ] {
+            let (slice, _) = <Urc as Parser>::parse(raw).unwrap();
+            assert!(<Urc as AtatUrc>::parse(slice).is_some());
+        }
     }
 }
