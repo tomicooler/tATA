@@ -38,17 +38,28 @@ enum EventType {
   EVENT_TYPE_LOW_BATTERY = 4;
 }
 
+message CellTower {
+  uint32 mcc = 1;
+  uint32 mnc = 2;
+  uint32 lac = 3;
+  uint32 cell_id = 4;
+  sint32 signal_dbm = 5;
+}
+
 message StatusUpdate {
   CarLocation car_location = 1;
   ParkLocation park_location = 2;
   EventType event_type = 3;
   optional bool service_enabled = 4;
+  repeated CellTower cell_towers = 5;
+  optional float battery = 6;
 }
 
 // Public device configuration (never includes sms_password).
 message DeviceConfig {
+  reserved 2;
+  reserved "apn";
   string phone_number = 1;
-  string apn = 2;
   bool service_enabled = 3;
   uint32 locator_poll_count = 4;
   uint32 check_period_seconds = 5;
@@ -61,9 +72,10 @@ message DeviceConfig {
 
 // Partial config update (unset fields remain unchanged).
 message ConfigUpdate {
+  reserved 3;
+  reserved "apn";
   optional string phone_number = 1;
   optional string sms_password = 2;
-  optional string apn = 3;
   optional uint32 locator_poll_count = 4;
   optional uint32 check_period_seconds = 5;
   optional bool call_after_boot = 6;

@@ -15,7 +15,7 @@
 - `pico/pico-lib/` — `#![no_std]` + `extern crate alloc` library containing:
   - `at.rs` — `PicoHW` hardware abstraction trait, `NoResponse`, and test mocks (`ClientMock`, `PicoMock`, `cmd_serialization_tests!`).
   - `urc.rs` — `Urc` enum of all unsolicited result codes.
-  - `network.rs`, `call.rs`, `sms.rs`, `gps.rs`, `gsm.rs`, `battery.rs`, `location.rs` — SIM868 AT command structs, parsers, and async helpers.
+  - `network.rs`, `call.rs`, `sms.rs`, `gps.rs`, `gsm.rs` (`AT+CENG` cell info), `battery.rs`, `location.rs` — SIM868 AT command structs, parsers, and async helpers.
   - `hexstr.rs` — UTF-8/UTF-16 (UCS2) hex string encoding/decoding (`UCS2HexString<N>`).
   - `protocol.rs` — Protobuf (`prost`) + URL-safe Base64 (`$Tata/<base64url_nopad>`) encoding/decoding from `proto/tata.proto`, plus human-readable `$tATA/...` command parsing and reply formatting.
   - `service.rs` — `Service`, `Configuration`, `DeviceStatus`, and SMS/call/location/parking/config business logic.
@@ -91,7 +91,7 @@ probe-rs attach --chip RP2040 pico/target/thumbv6m-none-eabi/debug/tATA-pico
 - Pins: LED `PIN_25`, SIM868 PWRKEY `PIN_14`, UART0 TX `PIN_0` / RX `PIN_1`, ADC `PIN_26` + internal temp sensor.
 - Watchdog: 6000 ms timeout, fed every 2000 ms by `watchdog_task`.
 - Board clock (`BoardClock`): `Rtc` (`RTC_IRQ`) on `rp2040`, `AonTimer` (`POWMAN_IRQ_TIMER`) on `rp2350`.
-- Persistent storage: last 64 KiB of flash (`STORAGE` `0x101F0000..0x10200000` in `pico/app/memory-rp2040.x`, `0x103F0000..0x10400000` in `pico/app/memory-rp2350.x`, selected in `pico/app/build.rs`) via `FlashStore` / `sequential-storage` (`MapStorage`, `postcard` versioned records for `Configuration` and `DeviceStatus`). Default config values (empty `phone_number`, `12345`, `internet.telekom`) are written on blank flash and configurable at runtime via `$tATA/config/<password>/...`. Empty `phone_number` is a valid state (outgoing alerts/calls and auto-answer are skipped until configured).
+- Persistent storage: last 64 KiB of flash (`STORAGE` `0x101F0000..0x10200000` in `pico/app/memory-rp2040.x`, `0x103F0000..0x10400000` in `pico/app/memory-rp2350.x`, selected in `pico/app/build.rs`) via `FlashStore` / `sequential-storage` (`MapStorage`, `postcard` versioned records for `Configuration` and `DeviceStatus`). Default config values (empty `phone_number`, `12345`) are written on blank flash and configurable at runtime via `$tATA/config/<password>/...` or `$Tata/...`. Empty `phone_number` is a valid state (outgoing alerts/calls and auto-answer are skipped until configured). No APN/GPRS config is used; when GPS has no fix, `AT+CENG` cell towers are sent via SMS and resolved on the Android app (beaconDB) or `scripts/cell_locate.py`.
 
 ## Secrets & Safety
 - Never commit real phone numbers, SIM PINs, APNs with credentials, `google-services.json`, `api_keys.xml`, or `phonenum.h` (`.gitignore` already ignores `phonenum.h`).

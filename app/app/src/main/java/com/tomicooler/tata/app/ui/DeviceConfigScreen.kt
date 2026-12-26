@@ -113,7 +113,6 @@ fun DeviceConfigScreen(
         var phone by remember(deviceId, base.phoneNumber) { mutableStateOf(base.phoneNumber) }
         var autoFilledPhone by remember(deviceId, base.phoneNumber) { mutableStateOf<String?>(null) }
         var newPassword by remember(deviceId) { mutableStateOf("") }
-        var apn by remember(deviceId, base.apn) { mutableStateOf(base.apn) }
         var polls by remember(deviceId, base.locatorPollCount) {
             mutableStateOf(base.locatorPollCount.toString())
         }
@@ -244,22 +243,6 @@ fun DeviceConfigScreen(
                 modifier = Modifier.fillMaxWidth(),
             )
 
-            OutlinedTextField(
-                value = apn,
-                onValueChange = { apn = it },
-                label = {
-                    Text(
-                        if (device.deviceConfig == null) {
-                            "Cellular APN (leave blank to keep)"
-                        } else {
-                            "Cellular APN (empty disables GSM fallback)"
-                        },
-                    )
-                },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -303,7 +286,6 @@ fun DeviceConfigScreen(
                     val minutesInt = checkMinutes.toIntOrNull()
                     val keepInt = keepNSms.toIntOrNull()
                     val trimmedPhone = phone.trim()
-                    val trimmedApn = apn.trim()
                     val phoneDigits = trimmedPhone.removePrefix("+")
 
                     when {
@@ -318,10 +300,6 @@ fun DeviceConfigScreen(
                         newPassword.isNotEmpty() &&
                             (newPassword.length > 30 || newPassword.contains('/')) -> {
                             validationError = "Password must be 1–30 chars and cannot contain '/'"
-                        }
-
-                        trimmedApn.length > 50 -> {
-                            validationError = "APN must be at most 50 characters"
                         }
 
                         pollsInt == null || pollsInt !in 1..60 -> {
@@ -341,7 +319,6 @@ fun DeviceConfigScreen(
                                 existing = device.deviceConfig,
                                 trimmedPhone = trimmedPhone,
                                 newPassword = newPassword,
-                                trimmedApn = trimmedApn,
                                 polls = pollsInt,
                                 checkPeriodSeconds = minutesInt * 60,
                                 debugAlerts = debugAlerts,
@@ -394,7 +371,6 @@ internal fun buildConfigUpdate(
     existing: DeviceConfigState?,
     trimmedPhone: String,
     newPassword: String,
-    trimmedApn: String,
     polls: Int,
     checkPeriodSeconds: Int,
     debugAlerts: Boolean,
@@ -408,13 +384,6 @@ internal fun buildConfigUpdate(
     }
     if (newPassword.isNotEmpty()) {
         this.smsPassword = newPassword
-    }
-    if (existing == null) {
-        if (trimmedApn.isNotEmpty()) {
-            this.apn = trimmedApn
-        }
-    } else if (trimmedApn != existing.apn) {
-        this.apn = trimmedApn
     }
     if (existing == null || polls != existing.locatorPollCount) {
         this.locatorPollCount = polls

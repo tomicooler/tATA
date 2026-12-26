@@ -3,6 +3,8 @@ package com.tomicooler.tata.app
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
+import com.tomicooler.tata.app.data.BeaconDbClient
+import com.tomicooler.tata.app.data.CellLocationResult
 import com.tomicooler.tata.app.data.DeviceConfigState
 import com.tomicooler.tata.app.data.DeviceSaveResult
 import com.tomicooler.tata.app.data.INITIAL_PHONE_RADIUS_METERS
@@ -14,6 +16,7 @@ import com.tomicooler.tata.app.ui.buildConfigUpdate
 import com.tomicooler.tata.app.ui.sanitizePhoneNumber
 import com.tomicooler.tata.proto.EventType
 import com.tomicooler.tata.proto.carLocation
+import com.tomicooler.tata.proto.cellTower
 import com.tomicooler.tata.proto.deviceConfig
 import com.tomicooler.tata.proto.parkLocation
 import com.tomicooler.tata.proto.position
@@ -188,7 +191,6 @@ class TataPreferencesTest {
             idB,
             deviceConfig {
                 phoneNumber = "+36309999999"
-                apn = "internet"
                 serviceEnabled = true
                 locatorPollCount = 12
                 checkPeriodSeconds = 600
@@ -199,7 +201,7 @@ class TataPreferencesTest {
                 keepNSms = 15
             },
         )
-        prefs.applyConfigError(idA, "Bad APN")
+        prefs.applyConfigError(idA, "Bad config")
 
         val state = prefs.current()
         val devA = state.devices.first { it.id == idA }
@@ -207,9 +209,10 @@ class TataPreferencesTest {
 
         assertNotNull(devA.carLocation)
         assertEquals(47.5, devA.carLocation!!.latitude, 1e-6)
+        assertFalse(devA.carLocation!!.isCellEstimate)
         assertNotNull(devA.parkLocation)
         assertFalse(devA.serviceEnabled)
-        assertEquals("Bad APN", devA.lastConfigError)
+        assertEquals("Bad config", devA.lastConfigError)
         assertEquals("pwA", devA.smsPassword)
         assertNull(devA.deviceConfig)
 
@@ -218,7 +221,7 @@ class TataPreferencesTest {
         assertTrue(devB.serviceEnabled)
         assertNull(devB.lastConfigError)
         assertEquals("pwB2", devB.smsPassword)
-        assertEquals("internet", devB.deviceConfig?.apn)
+        assertEquals("+36309999999", devB.deviceConfig?.phoneNumber)
         assertEquals(12, devB.deviceConfig?.locatorPollCount)
     }
 
@@ -257,12 +260,11 @@ class TataPreferencesTest {
     }
 
     @Test
-    fun buildConfigUpdateSkipsBlankApnWhenConfigNotYetLoaded() {
-        val notLoadedBlankApn = buildConfigUpdate(
-            existing = null,
+    fun buildConfigUpdateIncludesOnlyChangedFields() {
+        val loadedSame = buildConfigUpdate(
+            existing = DeviceConfigState(phoneNumber = "+36301234567"),
             trimmedPhone = "+36301234567",
             newPassword = "",
-            trimmedApn = "",
             polls = 10,
             checkPeriodSeconds = 900,
             debugAlerts = true,
@@ -271,14 +273,13 @@ class TataPreferencesTest {
             detectParking = true,
             keepNSms = 20,
         )
-        assertFalse(notLoadedBlankApn.hasApn())
+        assertEquals(0, loadedSame.serializedSize)
 
-        val notLoadedExplicitApn = buildConfigUpdate(
-            existing = null,
-            trimmedPhone = "+36301234567",
-            newPassword = "",
-            trimmedApn = "internet.telekom",
-            polls = 10,
+        val changed = buildConfigUpdate(
+            existing = DeviceConfigState(phoneNumber = "+36301234567"),
+            trimmedPhone = "+36309999999",
+            newPassword = "54321",
+            polls = 15,
             checkPeriodSeconds = 900,
             debugAlerts = true,
             batteryAlerts = true,
@@ -286,38 +287,84 @@ class TataPreferencesTest {
             detectParking = true,
             keepNSms = 20,
         )
-        assertTrue(notLoadedExplicitApn.hasApn())
-        assertEquals("internet.telekom", notLoadedExplicitApn.apn)
+        assertEquals("+36309999999", changed.phoneNumber)
+        assertEquals("54321", changed.smsPassword)
+        assertEquals(15, changed.locatorPollCount)
+        assertFalse(changed.hasCheckPeriodSeconds())
+    }
 
-        val loadedClearApn = buildConfigUpdate(
-            existing = DeviceConfigState(phoneNumber = "+36301234567", apn = "internet.telekom"),
-            trimmedPhone = "+36301234567",
-            newPassword = "",
-            trimmedApn = "",
-            polls = 10,
-            checkPeriodSeconds = 900,
-            debugAlerts = true,
-            batteryAlerts = true,
-            callAfterBoot = true,
-            detectParking = true,
-            keepNSms = 20,
+    @Test
+    fun beaconDbJsonSerializationAndParsing() {
+        val towers = listOf(
+            cellTower {
+                mcc = 216
+                mnc = 30
+                lac = 6699
+                cellId = 15437
+                signalDbm = -73
+            },
+            cellTower {
+                mcc = 216
+                mnc = 30
+                lac = 6699
+                cellId = 15438
+                signalDbm = -81
+            },
         )
-        assertTrue(loadedClearApn.hasApn())
-        assertEquals("", loadedClearApn.apn)
+        val req = BeaconDbClient.buildRequestJson(towers)
+        assertEquals(
+            """{"cellTowers":[{"radioType":"gsm","mobileCountryCode":216,"mobileNetworkCode":30,"locationAreaCode":6699,"cellId":15437,"signalStrength":-73},{"radioType":"gsm","mobileCountryCode":216,"mobileNetworkCode":30,"locationAreaCode":6699,"cellId":15438,"signalStrength":-81}]}""",
+            req,
+        )
+        assertEquals(
+            "216-30-6699-15437@-73,216-30-6699-15438@-81",
+            BeaconDbClient.formatCellSummary(towers),
+        )
 
-        val loadedSameApn = buildConfigUpdate(
-            existing = DeviceConfigState(phoneNumber = "+36301234567", apn = "internet.telekom"),
-            trimmedPhone = "+36301234567",
-            newPassword = "",
-            trimmedApn = "internet.telekom",
-            polls = 10,
-            checkPeriodSeconds = 900,
-            debugAlerts = true,
-            batteryAlerts = true,
-            callAfterBoot = true,
-            detectParking = true,
-            keepNSms = 20,
+        val parsed = BeaconDbClient.parseResponseJson(
+            """{"location":{"lat":47.497912,"lng":19.040235},"accuracy":1250.5}""",
         )
-        assertFalse(loadedSameApn.hasApn())
+        assertNotNull(parsed)
+        assertEquals(47.497912, parsed!!.latitude, 1e-6)
+        assertEquals(19.040235, parsed.longitude, 1e-6)
+        assertEquals(1250.5f, parsed.accuracyMeters, 1e-2f)
+        assertNull(BeaconDbClient.parseResponseJson("""{"error":{"code":404}}"""))
+    }
+
+    @Test
+    fun persistsCellEstimateFlagAndClearsOnGpsFix() = runTest {
+        val prefs = TataPreferences(createStore("cell_est"))
+        val id = (prefs.addDevice("Car", "+36301111111", "12345") as DeviceSaveResult.Success).deviceId
+
+        prefs.applyCellLocation(
+            deviceId = id,
+            location = CellLocationResult(47.5, 19.04, 1100f),
+            battery = 0.72f,
+            timestampMs = 5000L,
+        )
+        val afterCell = prefs.current().devices.first().carLocation
+        assertNotNull(afterCell)
+        assertTrue(afterCell!!.isCellEstimate)
+        assertEquals(1100f, afterCell.accuracyMeters, 1e-2f)
+        assertEquals(0.72f, afterCell.battery, 1e-3f)
+
+        prefs.applyStatusUpdate(
+            id,
+            statusUpdate {
+                carLocation = carLocation {
+                    position = position {
+                        latitude = 47.51
+                        longitude = 19.05
+                    }
+                    accuracy = 15f
+                    battery = 0.70f
+                    timestampMs = 6000L
+                }
+            },
+        )
+        val afterGps = prefs.current().devices.first().carLocation
+        assertNotNull(afterGps)
+        assertFalse(afterGps!!.isCellEstimate)
+        assertEquals(15f, afterGps.accuracyMeters, 1e-2f)
     }
 }

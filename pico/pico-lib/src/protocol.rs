@@ -19,8 +19,8 @@ pub mod proto {
 pub use proto::protector_event::Payload;
 pub use proto::tata_command::Action;
 pub use proto::{
-    CarLocation, ConfigUpdate, DeviceConfig, EventType, ParkLocation, Position, ProtectorEvent,
-    StatusUpdate, TataCommand,
+    CarLocation, CellTower, ConfigUpdate, DeviceConfig, EventType, ParkLocation, Position,
+    ProtectorEvent, StatusUpdate, TataCommand,
 };
 
 /// Encodes a `ProtectorEvent` as `"$Tata/<base64url_nopad>"`.
@@ -106,6 +106,48 @@ fn create_maps_link(pos: &Position) -> String {
 
 /// Formats a `StatusUpdate` as a human-readable SMS reply.
 pub fn format_human_status(status: &StatusUpdate) -> String {
+    if !status.cell_towers.is_empty() {
+        let mut ret = String::from("No GPS fix\nCells: ");
+        for (i, cell) in status.cell_towers.iter().take(3).enumerate() {
+            if i > 0 {
+                ret.push(',');
+            }
+            ret.push_str(
+                format!(
+                    "{}-{}-{}-{}@{}",
+                    cell.mcc, cell.mnc, cell.lac, cell.cell_id, cell.signal_dbm
+                )
+                .as_str(),
+            );
+        }
+        ret.push('\n');
+
+        let battery = status
+            .battery
+            .or_else(|| status.car_location.as_ref().map(|c| c.battery));
+        if let Some(bat) = battery {
+            ret.push_str(format!("Bat: {:.0}%", bat * 100.0f32).as_str());
+            if let Some(enabled) = status.service_enabled {
+                let state = if enabled { "on" } else { "off" };
+                ret.push_str(format!(", Service: {state}").as_str());
+            }
+            ret.push('\n');
+        } else if let Some(enabled) = status.service_enabled {
+            let state = if enabled { "on" } else { "off" };
+            ret.push_str(format!("Service: {state}\n").as_str());
+        }
+
+        if let Some(c) = status.car_location.as_ref()
+            && let Some(pos) = c.position.as_ref()
+        {
+            let last_line = format!("Last: {}", create_maps_link(pos));
+            if ret.len() + last_line.len() <= 160 {
+                ret.push_str(&last_line);
+            }
+        }
+        return ret;
+    }
+
     let mut ret = String::new();
 
     if let Some(c) = status.car_location.as_ref()
@@ -188,6 +230,8 @@ mod tests {
             }),
             event_type: EventType::ParkingDetected as i32,
             service_enabled: Some(true),
+            cell_towers: Vec::new(),
+            battery: Some(0.8912),
         }
     }
 
@@ -198,7 +242,6 @@ mod tests {
             password: String::from("12345"),
             action: Some(Action::SetConfig(ConfigUpdate {
                 phone_number: Some(String::from("+36307654321")),
-                apn: Some(String::from("internet")),
                 locator_poll_count: Some(15),
                 check_period_seconds: Some(300),
                 debug_alerts: Some(false),
@@ -248,7 +291,6 @@ mod tests {
             version: PROTOCOL_VERSION,
             payload: Some(Payload::Config(DeviceConfig {
                 phone_number: String::from("+36301234567"),
-                apn: String::from("online"),
                 service_enabled: true,
                 locator_poll_count: 10,
                 check_period_seconds: 900,
@@ -267,6 +309,41 @@ mod tests {
         );
         std::println!("GOLDEN_CONFIG_EVENT={cfg_encoded}");
         assert_eq!(decode_event(&cfg_encoded).unwrap(), cfg_event);
+
+        let cell_event = ProtectorEvent {
+            version: PROTOCOL_VERSION,
+            payload: Some(Payload::Status(StatusUpdate {
+                car_location: None,
+                park_location: None,
+                event_type: EventType::Unspecified as i32,
+                service_enabled: Some(true),
+                cell_towers: alloc::vec![
+                    CellTower {
+                        mcc: 216,
+                        mnc: 30,
+                        lac: 6699,
+                        cell_id: 15437,
+                        signal_dbm: -73,
+                    },
+                    CellTower {
+                        mcc: 216,
+                        mnc: 30,
+                        lac: 6699,
+                        cell_id: 15438,
+                        signal_dbm: -81,
+                    },
+                ],
+                battery: Some(0.85),
+            })),
+        };
+        let cell_encoded = encode_event(&cell_event);
+        assert!(
+            cell_encoded.len() <= 160,
+            "encoded cell status length {} exceeds 160",
+            cell_encoded.len()
+        );
+        std::println!("GOLDEN_CELL_EVENT={cell_encoded}");
+        assert_eq!(decode_event(&cell_encoded).unwrap(), cell_event);
     }
 
     #[test]
@@ -283,8 +360,48 @@ mod tests {
             park_location: None,
             event_type: EventType::Unspecified as i32,
             service_enabled: Some(false),
+            cell_towers: Vec::new(),
+            battery: None,
         };
         assert_eq!(format_human_status(&off_status), "Service off\n\n");
+
+        let cell_status = StatusUpdate {
+            car_location: Some(CarLocation {
+                position: Some(Position {
+                    latitude: 46.7624859,
+                    longitude: 18.6304591,
+                }),
+                accuracy: 25.0,
+                battery: 0.85,
+                timestamp_ms: 1_670_077_542_109,
+            }),
+            park_location: None,
+            event_type: EventType::Unspecified as i32,
+            service_enabled: Some(true),
+            cell_towers: alloc::vec![
+                CellTower {
+                    mcc: 216,
+                    mnc: 30,
+                    lac: 6699,
+                    cell_id: 15437,
+                    signal_dbm: -73,
+                },
+                CellTower {
+                    mcc: 216,
+                    mnc: 30,
+                    lac: 6699,
+                    cell_id: 15438,
+                    signal_dbm: -81,
+                },
+            ],
+            battery: Some(0.85),
+        };
+        let cell_text = format_human_status(&cell_status);
+        assert!(cell_text.len() <= 160, "cell_text too long: {}", cell_text);
+        assert_eq!(
+            cell_text,
+            "No GPS fix\nCells: 216-30-6699-15437@-73,216-30-6699-15438@-81\nBat: 85%, Service: on\nLast: https://maps.google.com/?q=46.7624859,18.6304591"
+        );
     }
 
     #[test]
