@@ -288,6 +288,7 @@ pub async fn get_gps_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
     client: &mut T,
     pico: &mut U,
     max_retries: u16,
+    min_timestamp_millis: Option<i64>,
 ) -> Option<location::Location> {
     send_command_logged(
         client,
@@ -300,6 +301,9 @@ pub async fn get_gps_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
     .ok();
 
     let mut result = None;
+    let mut min_ts = min_timestamp_millis;
+    let mut saw_unfixed = false;
+
     for i in 0..max_retries {
         pico.sleep(1000).await;
         info!("GPS attempt {}", i);
@@ -315,6 +319,28 @@ pub async fn get_gps_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
                 || resp.latitude.is_none()
                 || resp.longitude.is_none()
             {
+                saw_unfixed = true;
+                continue;
+            }
+
+            let ts = get_unix_timestamp_millis(resp.utc_date_time.unwrap());
+            if let Some(prev_ts) = min_ts
+                && ts <= prev_ts
+            {
+                debug!("GPS stale cached fix ignored (ts={})", ts);
+                continue;
+            }
+
+            // SIM868 retains its previous +CGNSINF fix across AT+CGNSPWR=0/1 cycles.
+            // If poll 0 immediately returns a fix (without seeing an unfixed state first)
+            // and we have further polls left, wait for UTC time to advance at least once
+            // to prove live satellite reception rather than a frozen cached buffer.
+            if !saw_unfixed && i == 0 && i + 1 < max_retries {
+                debug!(
+                    "GPS immediate fix on first poll (ts={}), waiting for advancing timestamp",
+                    ts
+                );
+                min_ts = Some(ts);
                 continue;
             }
 
@@ -323,7 +349,7 @@ pub async fn get_gps_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
                 latitude: resp.latitude.unwrap(),
                 longitude: resp.longitude.unwrap(),
                 accuracy: utils::estimate_gps_accuracy(pdop),
-                unix_timestamp_millis: get_unix_timestamp_millis(resp.utc_date_time.unwrap()),
+                unix_timestamp_millis: ts,
             });
             break;
         }
@@ -479,7 +505,7 @@ mod tests {
         client.results.push_back(Ok("".as_bytes())); // Turn off
 
         let mut pico = crate::at::tests::PicoMock::default();
-        let loc1 = get_gps_location(&mut client, &mut pico, 5).await;
+        let loc1 = get_gps_location(&mut client, &mut pico, 5, None).await;
         assert_eq!(5, client.sent_commands.len());
         assert_eq!("AT+CGNSPWR=1\r", client.sent_commands.get(0).unwrap());
         assert_eq!("AT+CGNSINF\r", client.sent_commands.get(1).unwrap());
@@ -512,9 +538,54 @@ mod tests {
         client.results.push_back(Ok(b"")); // Turn Off
         let mut pico = crate::at::tests::PicoMock::default();
 
-        assert!(get_gps_location(&mut client, &mut pico, 2).await.is_none());
+        assert!(
+            get_gps_location(&mut client, &mut pico, 2, None)
+                .await
+                .is_none()
+        );
         assert_eq!(client.sent_commands.len(), 4);
         assert_eq!(client.sent_commands[0], "AT+CGNSPWR=1\r");
         assert_eq!(client.sent_commands[3], "AT+CGNSPWR=0\r");
+    }
+
+    #[tokio::test]
+    async fn test_get_gps_location_ignores_stale_cached_fix_and_waits_for_newer() {
+        let stale = b"+CGNSINF: 1,1,20261226143258.000,47.500000,19.050000,100.0,0.0,0.0,1,,1.0,2.0,1.0,,8,6,2,,40,5.0,5.0";
+        let fresh = b"+CGNSINF: 1,1,20261226144758.000,47.500100,19.050100,100.0,0.0,0.0,1,,1.0,2.0,1.0,,8,6,2,,40,5.0,5.0";
+        let prev_ts = 1_798_295_578_000; // 2026-12-26T14:32:58Z
+
+        let mut client = crate::at::tests::ClientMock::default();
+        client.results.push_back(Ok(b"")); // Turn On
+        client.results.push_back(Ok(stale)); // poll 0: stale cached fix -> ignored
+        client.results.push_back(Ok(stale)); // poll 1: still stale -> ignored
+        client.results.push_back(Ok(fresh)); // poll 2: live newer fix -> accepted
+        client.results.push_back(Ok(b"")); // Turn Off
+        let mut pico = crate::at::tests::PicoMock::default();
+
+        let loc = get_gps_location(&mut client, &mut pico, 5, Some(prev_ts))
+            .await
+            .unwrap();
+        assert_eq!(loc.latitude, 47.500100);
+        assert!(loc.unix_timestamp_millis > prev_ts);
+        assert_eq!(client.sent_commands.len(), 5);
+    }
+
+    #[tokio::test]
+    async fn test_get_gps_location_rejects_frozen_cache_when_no_prev_timestamp() {
+        let frozen = b"+CGNSINF: 1,1,20261226143258.000,47.500000,19.050000,100.0,0.0,0.0,1,,1.0,2.0,1.0,,8,6,2,,40,5.0,5.0";
+
+        let mut client = crate::at::tests::ClientMock::default();
+        client.results.push_back(Ok(b"")); // Turn On
+        client.results.push_back(Ok(frozen)); // poll 0: immediate fix -> requires advancing ts
+        client.results.push_back(Ok(frozen)); // poll 1: unchanged -> still frozen
+        client.results.push_back(Ok(frozen)); // poll 2: unchanged -> still frozen
+        client.results.push_back(Ok(b"")); // Turn Off
+        let mut pico = crate::at::tests::PicoMock::default();
+
+        assert!(
+            get_gps_location(&mut client, &mut pico, 3, None)
+                .await
+                .is_none()
+        );
     }
 }
