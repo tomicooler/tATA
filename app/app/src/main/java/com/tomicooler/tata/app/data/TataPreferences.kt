@@ -76,6 +76,7 @@ data class TataUiState(
     val devices: List<DeviceState> = emptyList(),
     val selectedDeviceId: String? = null,
     val mapDarkTheme: Boolean? = null,
+    val isLoaded: Boolean = false,
 ) {
     val selectedDevice: DeviceState?
         get() = devices.firstOrNull { it.id == selectedDeviceId } ?: devices.firstOrNull()
@@ -196,6 +197,7 @@ class TataPreferences internal constructor(
             devices = devices,
             selectedDeviceId = selectedId,
             mapDarkTheme = prefs[MetaKeys.MAP_DARK_THEME],
+            isLoaded = true,
         )
     }
 

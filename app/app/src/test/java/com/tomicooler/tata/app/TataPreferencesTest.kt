@@ -254,7 +254,10 @@ class TataPreferencesTest {
     @Test
     fun persistsMapDarkThemePreference() = runTest {
         val prefs = TataPreferences(createStore("theme"))
-        assertNull(prefs.current().mapDarkTheme)
+        assertFalse(com.tomicooler.tata.app.data.TataUiState().isLoaded)
+        val initial = prefs.current()
+        assertTrue(initial.isLoaded)
+        assertNull(initial.mapDarkTheme)
 
         prefs.setMapDarkTheme(true)
         assertEquals(true, prefs.current().mapDarkTheme)

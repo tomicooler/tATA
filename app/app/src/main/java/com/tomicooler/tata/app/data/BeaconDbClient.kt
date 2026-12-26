@@ -22,7 +22,8 @@ data class CellLocationResult(
 object BeaconDbClient {
     const val ENDPOINT = "https://api.beacondb.net/v1/geolocate"
     private const val USER_AGENT = "tATA-Android/2.0 (https://github.com/tomicooler/tATA)"
-    private const val TIMEOUT_MS = 10_000
+    private const val CONNECT_TIMEOUT_MS = 3_500
+    private const val READ_TIMEOUT_MS = 4_000
 
     private val LAT_REGEX = Regex(""""lat"\s*:\s*(-?\d+(?:\.\d+)?)""")
     private val LNG_REGEX = Regex(""""lng"\s*:\s*(-?\d+(?:\.\d+)?)""")
@@ -68,8 +69,8 @@ object BeaconDbClient {
             try {
                 connection = (URL(ENDPOINT).openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
-                    connectTimeout = TIMEOUT_MS
-                    readTimeout = TIMEOUT_MS
+                    connectTimeout = CONNECT_TIMEOUT_MS
+                    readTimeout = READ_TIMEOUT_MS
                     doOutput = true
                     setRequestProperty("Content-Type", "application/json")
                     setRequestProperty("User-Agent", USER_AGENT)
