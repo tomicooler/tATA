@@ -14,9 +14,11 @@ class TataProtocolTest {
 
     // Golden vectors emitted by `cargo test protocol::tests -- --nocapture` in pico/pico-lib.
     private val goldenStatusEvent =
-        "\$Tata/CAESRgolChIJoBRSI5lhR0ARMfd_xGWhMkAVAEB6Qx2vJWQ_IN3dg8PNMBIZChIJhh-cTx2QR0AR4WnoVVPWMUAVAED6QxgBIAE"
+        "\$Tata/CAESSwolChIJoBRSI5lhR0ARMfd_xGWhMkAVAEB6Qx2vJWQ_IN3dg8PNMBIZChIJhh-cTx2QR0AR4WnoVVPWMUAVAED6QxgBIAE1ryVkPw"
     private val goldenConfigEvent =
-        "\$Tata/CAEaJwoMKzM2MzAxMjM0NTY3EgZvbmxpbmUYASAKKIQHMAE4AUABSAFQFA"
+        "\$Tata/CAEaHwoMKzM2MzAxMjM0NTY3GAEgCiiEBzABOAFAAUgBUBQ"
+    private val goldenCellEvent =
+        "\$Tata/CAESJyABKg4I2AEQHhirNCDNeCiRASoOCNgBEB4YqzQgzngooQE1mplZPw"
 
     @Test
     fun decodeGoldenStatusEvent() {
@@ -41,7 +43,6 @@ class TataProtocolTest {
         assertNotNull(event)
         val cfg = event!!.config
         assertEquals("+36301234567", cfg.phoneNumber)
-        assertEquals("online", cfg.apn)
         assertTrue(cfg.serviceEnabled)
         assertEquals(10, cfg.locatorPollCount)
         assertEquals(900, cfg.checkPeriodSeconds)
@@ -53,12 +54,29 @@ class TataProtocolTest {
     }
 
     @Test
+    fun decodeGoldenCellEvent() {
+        val event = TataProtocol.decodeEvent(goldenCellEvent)
+        assertNotNull(event)
+        val status = event!!.status
+        assertFalse(status.hasCarLocation())
+        assertTrue(status.serviceEnabled)
+        assertEquals(0.85f, status.battery, 1e-4f)
+        assertEquals(2, status.cellTowersList.size)
+        assertEquals(216, status.cellTowersList[0].mcc)
+        assertEquals(30, status.cellTowersList[0].mnc)
+        assertEquals(6699, status.cellTowersList[0].lac)
+        assertEquals(15437, status.cellTowersList[0].cellId)
+        assertEquals(-73, status.cellTowersList[0].signalDbm)
+        assertEquals(15438, status.cellTowersList[1].cellId)
+        assertEquals(-81, status.cellTowersList[1].signalDbm)
+    }
+
+    @Test
     fun commandRoundtripUsesUrlSafeBase64() {
         val cmd = TataProtocol.setConfigCommand(
             password = "12345",
             update = configUpdate {
                 phoneNumber = "+36307654321"
-                apn = "internet"
                 locatorPollCount = 15
                 checkPeriodSeconds = 300
                 debugAlerts = false

@@ -30,6 +30,7 @@ data class CarState(
     val accuracyMeters: Float,
     val battery: Float,
     val timestampMs: Long,
+    val isCellEstimate: Boolean = false,
 )
 
 data class ParkState(
@@ -40,7 +41,6 @@ data class ParkState(
 
 data class DeviceConfigState(
     val phoneNumber: String = "",
-    val apn: String = "",
     val serviceEnabled: Boolean = true,
     val locatorPollCount: Int = 10,
     val checkPeriodSeconds: Int = 900,
@@ -119,6 +119,7 @@ class TataPreferences internal constructor(
         val carAcc = floatPreferencesKey("${p}car_acc")
         val carBat = floatPreferencesKey("${p}car_bat")
         val carTs = longPreferencesKey("${p}car_ts")
+        val carIsCell = booleanPreferencesKey("${p}car_is_cell")
 
         val hasPark = booleanPreferencesKey("${p}has_park")
         val parkLat = doublePreferencesKey("${p}park_lat")
@@ -131,7 +132,6 @@ class TataPreferences internal constructor(
 
         val hasCfg = booleanPreferencesKey("${p}has_cfg")
         val cfgPhone = stringPreferencesKey("${p}cfg_phone")
-        val cfgApn = stringPreferencesKey("${p}cfg_apn")
         val cfgService = booleanPreferencesKey("${p}cfg_service")
         val cfgPolls = intPreferencesKey("${p}cfg_polls")
         val cfgCheckSecs = intPreferencesKey("${p}cfg_check_secs")
@@ -157,6 +157,7 @@ class TataPreferences internal constructor(
             carAcc,
             carBat,
             carTs,
+            carIsCell,
             hasPark,
             parkLat,
             parkLon,
@@ -166,7 +167,6 @@ class TataPreferences internal constructor(
             lastEventType,
             hasCfg,
             cfgPhone,
-            cfgApn,
             cfgService,
             cfgPolls,
             cfgCheckSecs,
@@ -366,7 +366,11 @@ class TataPreferences internal constructor(
 
             prefs[keys.lastUpdateMs] = System.currentTimeMillis()
             prefs[keys.lastEventType] = update.eventTypeValue
-            prefs.remove(keys.pendingMessage)
+            if (update.cellTowersList.isNotEmpty()) {
+                prefs[keys.pendingMessage] = "Resolving cell tower location…"
+            } else {
+                prefs.remove(keys.pendingMessage)
+            }
 
             if (update.hasCarLocation() && update.carLocation.hasPosition()) {
                 val car = update.carLocation
@@ -376,6 +380,7 @@ class TataPreferences internal constructor(
                 prefs[keys.carAcc] = car.accuracy
                 prefs[keys.carBat] = car.battery
                 prefs[keys.carTs] = car.timestampMs
+                prefs[keys.carIsCell] = false
             }
 
             if (update.hasParkLocation() && update.parkLocation.hasPosition()) {
@@ -394,6 +399,29 @@ class TataPreferences internal constructor(
         }
     }
 
+    suspend fun applyCellLocation(
+        deviceId: String,
+        location: CellLocationResult,
+        battery: Float?,
+        timestampMs: Long = System.currentTimeMillis(),
+    ) {
+        dataStore.edit { prefs ->
+            val ids = parseDeviceIds(prefs[MetaKeys.DEVICE_IDS].orEmpty())
+            if (!ids.contains(deviceId)) return@edit
+            val keys = DeviceKeys(deviceId)
+
+            prefs[keys.hasCar] = true
+            prefs[keys.carLat] = location.latitude
+            prefs[keys.carLon] = location.longitude
+            prefs[keys.carAcc] = location.accuracyMeters
+            prefs[keys.carBat] = battery ?: (prefs[keys.carBat] ?: 1f)
+            prefs[keys.carTs] = timestampMs
+            prefs[keys.carIsCell] = true
+            prefs[keys.lastUpdateMs] = timestampMs
+            prefs.remove(keys.pendingMessage)
+        }
+    }
+
     suspend fun applyDeviceConfig(deviceId: String, config: DeviceConfig) {
         dataStore.edit { prefs ->
             val ids = parseDeviceIds(prefs[MetaKeys.DEVICE_IDS].orEmpty())
@@ -402,7 +430,6 @@ class TataPreferences internal constructor(
 
             prefs[keys.hasCfg] = true
             prefs[keys.cfgPhone] = config.phoneNumber
-            prefs[keys.cfgApn] = config.apn
             prefs[keys.cfgService] = config.serviceEnabled
             prefs[keys.cfgPolls] = config.locatorPollCount
             prefs[keys.cfgCheckSecs] = config.checkPeriodSeconds
@@ -492,6 +519,7 @@ class TataPreferences internal constructor(
                 accuracyMeters = prefs[keys.carAcc] ?: 0f,
                 battery = prefs[keys.carBat] ?: 0f,
                 timestampMs = prefs[keys.carTs] ?: 0L,
+                isCellEstimate = prefs[keys.carIsCell] ?: false,
             )
         } else {
             null
@@ -510,7 +538,6 @@ class TataPreferences internal constructor(
         val cfg = if (prefs[keys.hasCfg] == true) {
             DeviceConfigState(
                 phoneNumber = prefs[keys.cfgPhone].orEmpty(),
-                apn = prefs[keys.cfgApn].orEmpty(),
                 serviceEnabled = prefs[keys.cfgService] ?: true,
                 locatorPollCount = prefs[keys.cfgPolls] ?: 10,
                 checkPeriodSeconds = prefs[keys.cfgCheckSecs] ?: 900,

@@ -8,16 +8,17 @@ use libm::pow;
 use serde::{Deserialize, Serialize};
 
 use crate::call::{dial_number, hangup};
+use crate::gsm::{CellInfo, MAX_CELL_TOWERS};
 use crate::location::Location;
 use crate::protocol::{
-    Action, CarLocation, ConfigUpdate, DeviceConfig, EventType, HumanCommand, PROTOCOL_PREFIX,
-    PROTOCOL_VERSION, ParkLocation, Payload, Position, ProtectorEvent, StatusUpdate,
-    decode_command_payload, encode_event, format_human_status, parse_human_command,
+    Action, CarLocation, CellTower, ConfigUpdate, DeviceConfig, EventType, HumanCommand,
+    PROTOCOL_PREFIX, PROTOCOL_VERSION, ParkLocation, Payload, Position, ProtectorEvent,
+    StatusUpdate, decode_command_payload, encode_event, format_human_status, parse_human_command,
 };
 use crate::sms::{SmsStat, read_sms, send_sms};
 use crate::store::Store;
 use crate::utils::{get_distance_in_meters, is_distance_big_enough, truncate_to_heapless};
-use crate::{battery, call, gps, location, network, sms};
+use crate::{battery, call, gps, gsm, network, sms};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Configuration {
@@ -30,8 +31,6 @@ pub struct Configuration {
     pub phone_number: String<30>,
     // Password for the SMS commands
     pub sms_password: String<30>,
-    // Cellular APN for GSM location fallback (leave empty to disable GSM fallback)
-    pub apn: String<50>,
 
     // The device wakes up every check_period_seconds and
     // refreshes the device's location, battery, parking state, etc
@@ -67,6 +66,7 @@ pub struct Service {
     pub cfg: Configuration,
     pub status: DeviceStatus,
     pub active_call_deadline_ms: Option<i64>,
+    pub last_cells: atat::heapless::Vec<CellInfo, MAX_CELL_TOWERS>,
 }
 
 impl Service {
@@ -75,6 +75,7 @@ impl Service {
             cfg,
             status,
             active_call_deadline_ms: None,
+            last_cells: atat::heapless::Vec::new(),
         }
     }
 
@@ -126,9 +127,8 @@ fn is_valid_phone(value: &str) -> bool {
 impl Configuration {
     pub fn format_public_summary(&self) -> alloc::string::String {
         format!(
-            "phone:{}\napn:{}\ndbg:{}\npolls:{}\nchecksecs:{}\nbat:{}\nbootcall:{}\nkeepsms:{}\nservice:{}",
+            "phone:{}\ndbg:{}\npolls:{}\nchecksecs:{}\nbat:{}\nbootcall:{}\nkeepsms:{}\nservice:{}",
             self.phone_number.as_str(),
-            self.apn.as_str(),
             on_off(self.debug_alerts),
             self.locator_poll_count,
             self.check_period_seconds,
@@ -142,7 +142,6 @@ impl Configuration {
     pub fn to_proto(&self) -> DeviceConfig {
         DeviceConfig {
             phone_number: self.phone_number.as_str().to_string(),
-            apn: self.apn.as_str().to_string(),
             service_enabled: self.service_enabled,
             locator_poll_count: self.locator_poll_count as u32,
             check_period_seconds: self.check_period_seconds,
@@ -167,11 +166,6 @@ impl Configuration {
             return Err("invalid pass");
         }
         self.sms_password = String::<30>::try_from(value).map_err(|_| "invalid pass")?;
-        Ok(())
-    }
-
-    fn set_apn(&mut self, value: &str) -> Result<(), &'static str> {
-        self.apn = String::<50>::try_from(value).map_err(|_| "invalid apn")?;
         Ok(())
     }
 
@@ -203,7 +197,6 @@ impl Configuration {
         match key {
             "phone" => self.set_phone(value)?,
             "pass" => self.set_password(value)?,
-            "apn" => self.set_apn(value)?,
             "dbg" => self.debug_alerts = parse_on_off(value)?,
             "bat" => self.battery_alerts = parse_on_off(value)?,
             "bootcall" => self.call_after_boot = parse_on_off(value)?,
@@ -230,9 +223,6 @@ impl Configuration {
         }
         if let Some(pass) = update.sms_password.as_deref() {
             self.set_password(pass)?;
-        }
-        if let Some(apn) = update.apn.as_deref() {
-            self.set_apn(apn)?;
         }
         if let Some(polls) = update.locator_poll_count {
             self.set_polls(polls)?;
@@ -272,7 +262,6 @@ impl Service {
         info!("######### CONFIGURATION #########");
         info!("  phone_number: {}", &self.cfg.phone_number);
         info!("  sms_password: ***");
-        info!("  apn: {}", &self.cfg.apn);
         info!("");
         info!("  service_enabled: {}", self.cfg.service_enabled);
         info!("  locator_poll_count: {}", &self.cfg.locator_poll_count);
@@ -628,20 +617,14 @@ impl Service {
     ) {
         info!("Service: trying to update location");
 
-        let new_location = if self.cfg.apn.is_empty() || self.active_call_deadline_ms.is_some() {
-            gps::get_gps_location(client, pico, self.cfg.locator_poll_count).await
-        } else {
-            location::get_location(
-                client,
-                pico,
-                self.cfg.locator_poll_count,
-                self.cfg.apn.as_str(),
-            )
-            .await
-        };
+        let new_location = gps::get_gps_location(client, pico, self.cfg.locator_poll_count).await;
         let Some(mut new_location) = new_location else {
+            // No GPS fix: capture serving + neighboring GSM cell towers via AT+CENG
+            // (zero mobile data required) so status replies can still provide a cell estimate.
+            self.last_cells = gsm::get_cell_towers(client, pico).await;
             return;
         };
+        self.last_cells.clear();
 
         info!("Location received {}", new_location);
 
@@ -795,11 +778,25 @@ impl Service {
             accuracy: l.accuracy as f32,
         });
 
+        let cell_towers = self
+            .last_cells
+            .iter()
+            .map(|c| CellTower {
+                mcc: c.mcc as u32,
+                mnc: c.mnc as u32,
+                lac: c.lac as u32,
+                cell_id: c.cell_id,
+                signal_dbm: c.signal_dbm,
+            })
+            .collect();
+
         StatusUpdate {
             car_location,
             park_location,
             event_type: event_type as i32,
             service_enabled: Some(self.cfg.service_enabled),
+            cell_towers,
+            battery: Some(self.status.battery),
         }
     }
 
@@ -828,10 +825,16 @@ impl Service {
         phone_number: &String<30>,
         event_type: EventType,
     ) {
-        let event = ProtectorEvent {
+        let mut status = self.build_status_update(event_type);
+        let mut event = ProtectorEvent {
             version: PROTOCOL_VERSION,
-            payload: Some(Payload::Status(self.build_status_update(event_type))),
+            payload: Some(Payload::Status(status.clone())),
         };
+        // Trim trailing neighbor cell towers if needed so the encoded SMS always fits in 160 chars.
+        while encode_event(&event).len() > 160 && status.cell_towers.len() > 1 {
+            status.cell_towers.pop();
+            event.payload = Some(Payload::Status(status.clone()));
+        }
         self.send_proto_event(client, pico, phone_number, &event)
             .await;
     }
@@ -890,7 +893,6 @@ mod tests {
             Configuration {
                 phone_number: String::try_from("+36301234567").unwrap(),
                 sms_password: String::try_from("12345").unwrap(),
-                apn: String::new(),
                 service_enabled: true,
                 locator_poll_count: 1,
                 check_period_seconds: 15 * 60,
@@ -1088,7 +1090,7 @@ mod tests {
         let mut store = StoreMock::default();
 
         // Trailing slash omitted intentionally.
-        let body = "$tATA/config/12345/phone:+36307654321/pass:98765/apn:internet/dbg:off/polls:15/checksecs:300/bat:off/bootcall:off/keepsms:5";
+        let body = "$tATA/config/12345/phone:+36307654321/pass:98765/dbg:off/polls:15/checksecs:300/bat:off/bootcall:off/keepsms:5";
         let resp = cmgr_response("REC UNREAD", "+36301234567", body);
         let mut client = ClientMock::default();
         client.results.push_back(Ok(resp.as_bytes()));
@@ -1101,7 +1103,6 @@ mod tests {
 
         assert_eq!(service.cfg.phone_number.as_str(), "+36307654321");
         assert_eq!(service.cfg.sms_password.as_str(), "98765");
-        assert_eq!(service.cfg.apn.as_str(), "internet");
         assert!(!service.cfg.debug_alerts);
         assert_eq!(service.cfg.locator_poll_count, 15);
         assert_eq!(service.cfg.check_period_seconds, 300);
@@ -1110,7 +1111,7 @@ mod tests {
         assert_eq!(service.cfg.keep_n_sms, 5);
         assert_eq!(store.saved_configs.len(), 1);
 
-        let expected_reply = "phone:+36307654321\napn:internet\ndbg:off\npolls:15\nchecksecs:300\nbat:off\nbootcall:off\nkeepsms:5\nservice:on";
+        let expected_reply = "phone:+36307654321\ndbg:off\npolls:15\nchecksecs:300\nbat:off\nbootcall:off\nkeepsms:5\nservice:on";
         assert!(!expected_reply.contains("98765"));
         let expected_hex: String<640> = encode_utf16_hex_string(expected_reply.as_bytes()).unwrap();
         assert_eq!(
@@ -1238,14 +1239,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_handle_call_ended_clears_deadline_and_skips_gsm_during_call() {
+    async fn test_handle_call_ended_clears_deadline() {
         let mut service = test_service();
-        service.cfg.apn = String::try_from("online").unwrap();
         let mut pico = PicoMock {
             uptime_millis: 1_767_271_200_000,
             ..Default::default()
         };
-        let mut store = StoreMock::default();
         let mut client = ClientMock::default();
         client.results.push_back(Ok(b"")); // ATD
         service.call_paired_phone(&mut client, &mut pico).await;
@@ -1253,16 +1252,6 @@ mod tests {
             service.active_call_deadline_ms(),
             Some(1_767_271_200_000 + FIVE_MINUTES_IN_MILLIS as i64)
         );
-
-        // During an active call, refresh uses GPS only (skips GSM GPRS fallback).
-        let mut client = ClientMock::default();
-        client.results.push_back(Ok(b"")); // AT+CGNSPWR=1
-        client
-            .results
-            .push_back(Ok(b"+CGNSINF: 1,0,,,,,,,,,,,,,,,,,,,")); // no fix
-        client.results.push_back(Ok(b"")); // AT+CGNSPWR=0
-        service.refresh(&mut client, &mut pico, &mut store).await;
-        assert!(!client.sent_commands.iter().any(|c| c.contains("CGATT")));
 
         // Remote hangup URC clears deadline without sending AT+CHUP;.
         service.handle_call_ended();
@@ -1273,13 +1262,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_refresh_falls_back_to_gsm_when_apn_configured() {
+    async fn test_refresh_falls_back_to_ceng_cells_when_gps_has_no_fix() {
         let mut service = test_service();
-        service.cfg.apn = String::try_from("online").unwrap();
-        let mut pico = PicoMock {
-            uptime_millis: 1_670_932_941_000,
-            ..Default::default()
-        };
+        let mut pico = PicoMock::default();
         let mut store = StoreMock::default();
         let mut client = ClientMock::default();
         // GPS returns no fix
@@ -1288,27 +1273,40 @@ mod tests {
             .results
             .push_back(Ok(b"+CGNSINF: 1,0,,,,,,,,,,,,,,,,,,,"));
         client.results.push_back(Ok(b"")); // AT+CGNSPWR=0
-        // GSM fallback returns a valid cell fix
-        client.results.push_back(Ok(b"")); // AT+CGATT=1
-        client.results.push_back(Ok(b"")); // AT+SAPBR Contype
-        client.results.push_back(Ok(b"")); // AT+SAPBR APN
-        client.results.push_back(Ok(b"")); // AT+SAPBR open
-        client.results.push_back(Ok(b"+SAPBR: 1,1,\"10.89.193.1\"")); // AT+SAPBR query
-        client.results.push_back(Ok(b"")); // AT+CLBSCFG
-        client
-            .results
-            .push_back(Ok(b"+CLBS: 0,18.6304591,46.7624859,550,22/12/13,12:02:21"));
-        client.results.push_back(Ok(b"")); // AT+SAPBR close
-        client.results.push_back(Ok(b"")); // AT+CGATT=0
+        // Fallback queries AT+CENG (no GPRS)
+        client.results.push_back(Ok(b"")); // AT+CENG=3
+        client.results.push_back(Ok(
+            b"+CENG: 3,0\r\n+CENG: 0,216,30,1a2b,3c4d,12,40\r\n+CENG: 1,216,30,1a2b,3c4e,15,32\r\n",
+        ));
+        client.results.push_back(Ok(b"")); // AT+CENG=0
 
         service.refresh(&mut client, &mut pico, &mut store).await;
 
-        let loc = service.status.location.unwrap();
-        assert_eq!(loc.latitude, 46.7624859);
-        assert_eq!(loc.longitude, 18.6304591);
-        assert!(loc.accuracy > 2000.0);
-        assert_eq!(loc.unix_timestamp_millis, 1_670_932_941_000);
-        assert_eq!(store.saved_statuses.len(), 1);
+        assert!(service.status.location.is_none());
+        assert_eq!(service.last_cells.len(), 2);
+        assert_eq!(service.last_cells[0].lac, 0x1a2b);
+        assert_eq!(service.last_cells[0].cell_id, 0x3c4d);
+        assert_eq!(service.last_cells[0].signal_dbm, -73);
+
+        let status = service.build_status_update(EventType::Unspecified);
+        assert_eq!(status.cell_towers.len(), 2);
+        assert_eq!(status.cell_towers[0].mcc, 216);
+        assert_eq!(status.cell_towers[0].mnc, 30);
+        assert_eq!(status.cell_towers[0].lac, 0x1a2b);
+        assert_eq!(status.cell_towers[0].cell_id, 0x3c4d);
+        assert_eq!(status.cell_towers[0].signal_dbm, -73);
+        assert_eq!(status.battery, Some(1.0));
+        assert!(store.saved_statuses.is_empty());
+
+        // Subsequent GPS fix clears stale cell fallback list.
+        let fix = b"+CGNSINF: 1,1,20260101120000.000,47.000000,19.000000,100.0,0.0,0.0,1,,1.0,2.0,1.0,,8,6,2,,40,5.0,5.0\r\n";
+        let mut client = ClientMock::default();
+        client.results.push_back(Ok(b""));
+        client.results.push_back(Ok(fix));
+        client.results.push_back(Ok(b""));
+        service.refresh(&mut client, &mut pico, &mut store).await;
+        assert!(service.status.location.is_some());
+        assert!(service.last_cells.is_empty());
     }
 
     #[tokio::test]
@@ -1348,7 +1346,6 @@ mod tests {
             action: Some(Action::SetConfig(ConfigUpdate {
                 phone_number: Some("+36307654321".to_string()),
                 sms_password: Some("98765".to_string()),
-                apn: Some("internet".to_string()),
                 locator_poll_count: Some(15),
                 check_period_seconds: Some(300),
                 call_after_boot: Some(false),
@@ -1369,7 +1366,6 @@ mod tests {
             .await;
         assert_eq!(service.cfg.phone_number.as_str(), "+36307654321");
         assert_eq!(service.cfg.sms_password.as_str(), "98765");
-        assert_eq!(service.cfg.apn.as_str(), "internet");
         assert_eq!(service.cfg.locator_poll_count, 15);
         assert_eq!(service.cfg.check_period_seconds, 300);
         assert!(!service.cfg.call_after_boot);

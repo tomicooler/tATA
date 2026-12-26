@@ -9,6 +9,7 @@ import android.telephony.PhoneNumberUtils
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ProcessLifecycleOwner
 import com.tomicooler.tata.app.TataApplication
+import com.tomicooler.tata.app.data.BeaconDbClient
 import com.tomicooler.tata.app.data.NotificationHelper
 import com.tomicooler.tata.app.protocol.TataProtocol
 import com.tomicooler.tata.proto.ProtectorEvent
@@ -53,6 +54,29 @@ class SmsReceiver : BroadcastReceiver() {
                     when (event.payloadCase) {
                         ProtectorEvent.PayloadCase.STATUS -> {
                             prefs.applyStatusUpdate(device.id, event.status)
+                            if (event.status.cellTowersList.isNotEmpty()) {
+                                val resolved = BeaconDbClient.geolocate(event.status.cellTowersList)
+                                val battery = when {
+                                    event.status.hasBattery() -> event.status.battery
+                                    event.status.hasCarLocation() -> event.status.carLocation.battery
+                                    else -> null
+                                }
+                                if (resolved != null) {
+                                    prefs.applyCellLocation(
+                                        deviceId = device.id,
+                                        location = resolved,
+                                        battery = battery,
+                                    )
+                                } else {
+                                    val summary = BeaconDbClient.formatCellSummary(
+                                        event.status.cellTowersList,
+                                    )
+                                    prefs.setPendingMessage(
+                                        device.id,
+                                        "No GPS fix · Cells: $summary",
+                                    )
+                                }
+                            }
                             if (!isAppInForeground()) {
                                 NotificationHelper.showStatusNotification(
                                     context = context,

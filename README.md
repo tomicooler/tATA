@@ -8,7 +8,7 @@ A car anti-theft and GPS/GSM tracking firmware written in `#![no_std]` Rust for 
 
 ## Features
 
-- **Location tracking** — On-demand and periodic location fixes using GNSS (GPS/GLONASS), falling back to GSM base-station positioning (`AT+CLBS`) when GPS has no fix and an APN is configured.
+- **Location tracking** — On-demand and periodic location fixes using GNSS (GPS/GLONASS), falling back to raw GSM serving/neighbor cell tower info (`AT+CENG`) when GPS has no fix—requiring **zero mobile data** on the tracker SIM. The companion Android app resolves those cell towers automatically via [beaconDB](https://beacondb.net/), and human SMS users can resolve them with [scripts/cell_locate.py](scripts/cell_locate.py).
 - **Parking & theft detection** — Detects when the car stays stationary for 25 minutes (or set manually via SMS), refines parking accuracy as better fixes arrive, and alerts by SMS + phone call if the car leaves the zone.
 - **Ignition-on detection (`bootcall`)** — Optionally calls the configured alert phone number on boot. When the Pico is wired to charge only while the car's ignition is on, applying charge power reboots the Pico and triggers the boot call.
 - **Microphone monitoring** — Auto-answers calls from the paired phone number (rejecting unknown callers), and can call you back on demand.
@@ -35,7 +35,7 @@ flowchart LR
    - Probes the SIM868 with `AT` (calling the `GP14` `PWRKEY` power-on sequence only if unresponsive), locks baud rate to `115200`, ensures full RF (`AT+CFUN=1`), waits for SIM readiness (`AT+CPIN?`), and waits for voice/SMS registration (`AT+CREG?`).
    - Initializes call audio/CLIP, UCS2 SMS mode, syncs the board clock (RTC on RP2040, AON timer on RP2350) from GNSS time, and optionally calls the paired phone (`bootcall`).
 2. **Main event loop**
-   - **Periodic RTC alarm** (interval from `checksecs`): when `service` is enabled, checks battery level and runs a location refresh (GPS first, GSM fallback if an APN is set), updating parking/theft state and persisting status to flash.
+   - **Periodic RTC alarm** (interval from `checksecs`): when `service` is enabled, checks battery level and runs a location refresh (GPS first, recording serving/neighbor GSM cells via `AT+CENG` if GPS has no fix), updating parking/theft state and persisting status to flash.
    - **Incoming SMS (`+CMTI`)**: parses `$Tata/<base64url>` (Protobuf commands from the Android app) or `$tATA/...` (human-readable commands), authenticates with the password, executes actions, persists changes, and replies by SMS.
    - **Incoming call (`+CLIP`)**: auto-answers after 2 s if the caller matches the configured `phone`; otherwise hangs up immediately.
 
@@ -47,9 +47,8 @@ On first boot (blank flash), tATA saves these default settings:
 | :--- | :--- | :--- | :--- |
 | `phone` | Paired alert/caller phone number | *(empty)* | Empty (disables outgoing alerts/calls and call auto-answer), or `+` (optional) + digits, max 30 chars |
 | `pass` | Password for all SMS commands | `12345` | Non-empty, no `/`, max 30 chars |
-| `apn` | Cellular APN for GSM location fallback | `internet.telekom` | Max 50 chars (empty disables GSM fallback) |
 | `dbg` | Send machine SMS on park/update/theft events | `on` | `on` / `off` |
-| `polls` | Max GPS/GSM polling attempts per refresh | `10` | `1..=60` |
+| `polls` | Max GPS polling attempts per refresh | `10` | `1..=60` |
 | `checksecs` | Periodic check interval (seconds) | `900` | `60..=3540` (1–59 minutes) |
 | `bat` | Send low battery SMS alerts (< 25%) | `on` | `on` / `off` |
 | `bootcall` | Call paired phone after boot | `on` | `on` / `off` |
@@ -72,7 +71,7 @@ The `app/` directory contains the companion Android app (*tATA*, Kotlin / Jetpac
 - **Explicit user control (no surprise SMS costs)** — Opening the app or switching devices never sends an SMS automatically; commands are sent only when you press a button (Service toggle, Park toggle, Refresh location, Request callback, or Device configuration actions).
 - **Voice calls & navigation** — Dedicated buttons on the map screen to navigate to the car, center on the car or park zone, request a callback from the tracker via SMS, or place a direct phone call to the tracker SIM.
 - **Remote device configuration** — Load and update all tracker settings over SMS from the **Device configuration** screen. When the tracker's **Alert Phone Number** is empty, the app tries to pre-fill the phone's main SIM number and notes that it is not yet saved to the tracker device.
-- **Background alerts** — Incoming `$Tata/...` status SMS messages from any configured tracker update its cached state and post a per-device notification when the app is in the background; tapping the notification opens the app directly to that device.
+- **Background alerts & cell-tower fallback** — Incoming `$Tata/...` status SMS messages from any configured tracker update its cached state and post a per-device notification when the app is in the background; tapping the notification opens the app directly to that device. When a status reply contains `AT+CENG` cell towers (no GPS fix), the app automatically resolves an approximate location via [beaconDB](https://beacondb.net/) using the phone's internet connection and labels it `(cell)` on the map.
 
 ### Building & Installing the Android App
 
@@ -123,10 +122,10 @@ $tATA/config/<current_password>/<key>:<value>/<key>:<value>/...
 - On success, tATA saves the new configuration to flash and replies with the **full configuration (without the password)**.
 - Wrong passwords are ignored silently.
 
-**Recommended first SMS** (set your own phone number, password, and carrier APN):
+**Recommended first SMS** (set your own alert phone number and password):
 
 ```text
-$tATA/config/12345/phone:+36309998877/pass:54321/apn:internet/
+$tATA/config/12345/phone:+36309998877/pass:54321/
 ```
 
 **More examples:**
@@ -134,14 +133,13 @@ $tATA/config/12345/phone:+36309998877/pass:54321/apn:internet/
 ```text
 $tATA/config/54321/dbg:off/polls:15/checksecs:300/bat:off/bootcall:off/keepsms:10
 $tATA/config/54321/phone:/   # clears the alert phone number
-$tATA/config/54321/phone:+36309998877/pass:54321/apn:online/dbg:on/polls:10/checksecs:900/bat:on/bootcall:on/keepsms:20/
+$tATA/config/54321/phone:+36309998877/pass:54321/dbg:on/polls:10/checksecs:900/bat:on/bootcall:on/keepsms:20/
 ```
 
 **Example confirmation reply:**
 
 ```text
 phone:+36309998877
-apn:internet
 dbg:on
 polls:10
 checksecs:900
@@ -157,25 +155,47 @@ All human-readable operational commands use the format `$tATA/<command>/<passwor
 
 | SMS | Action |
 | :--- | :--- |
-| `$tATA/location/<password>` | Refreshes battery + location and replies with a Google Maps link, accuracy, battery %, timestamp, and park distance |
+| `$tATA/location/<password>` | Refreshes battery + location and replies with a Google Maps link, accuracy, battery %, timestamp, and park distance (or `Cells: ...` from `AT+CENG` if GPS has no fix) |
 | `$tATA/call/<password>` | Calls the sender back (up to 5 minutes) for microphone monitoring |
 | `$tATA/park on/<password>` | Sets the current location as the parked zone (minimum 150 m radius) |
 | `$tATA/park off/<password>` | Clears the parked zone |
 | `$tATA/service on/<password>` | Enables periodic background battery/location checks (persisted) |
 | `$tATA/service off/<password>` | Disables periodic background checks (manual `$tATA/location` still works; persisted) |
 
+### Resolving Cell-Tower SMS Replies (No GPS Fix)
+
+When GPS cannot get a fix (for example in an underground garage), `$tATA/location/<password>` replies with the serving and strongest neighboring GSM cells in `<mcc>-<mnc>-<lac>-<cellid>@<dbm>` format (plus the last known GPS link if it fits in 160 chars):
+
+```text
+No GPS fix
+Cells: 216-30-6699-15437@-73,216-30-6699-15438@-81
+Bat: 85%, Service: on
+Last: https://maps.google.com/?q=46.7624859,18.6304591
+```
+
+Paste the `Cells: ...` line (or the whole SMS) into [scripts/cell_locate.py](scripts/cell_locate.py) (uses Python 3 stdlib only and queries the free, no-API-key [beaconDB](https://beacondb.net/) API):
+
+```shell
+python3 scripts/cell_locate.py "Cells: 216-30-6699-15437@-73,216-30-6699-15438@-81"
+
+# optional fallback using a free OpenCelliD API key:
+python3 scripts/cell_locate.py --opencellid-key YOUR_KEY "Cells: 216-30-6699-15437@-73"
+```
+
 ## Known Limitations
 
-- During an active voice call, periodic refreshes skip GSM GPRS fallback (GPS only) until the call ends.
+- **Why `AT+CLBS` (SIMCom built-in GSM location) is not used:** SIM868's `AT+CLBS` command talks over a proprietary TCP protocol to SIMCom's free `lbs-simcom.com:3002` backend, which is unreliable outside China and consistently returns backend errors (`+CLBS: 1` *Location Failed* / `+CLBS: 7` *Other Error*) even on a working GPRS bearer. In addition, the SIM868's built-in SSL stack (`AT+HTTPSSL=1`) cannot reliably negotiate modern TLS 1.2/1.3 + SNI handshakes directly with public HTTPS geolocation APIs such as beaconDB or OpenCelliD. Instead, tATA queries raw serving/neighbor cell IDs locally via `AT+CENG` (requiring **no APN or mobile data** on the tracker SIM) and resolves them on the Android app or via [scripts/cell_locate.py](scripts/cell_locate.py).
+- Because the Pico does not resolve `AT+CENG` cell IDs to coordinates on-device, automatic parking/theft detection relies on GPS fixes (plus `bootcall` for ignition-on alerts).
 - On Android 13+, sideloaded APKs must enable *Allow restricted settings* in *App info* before granting SMS permissions.
 
 ## Project Structure
 
 - `proto/tata.proto` — Shared Protobuf wire schema for firmware and Android app (`$Tata/<base64url_nopad>`).
 - `pico/` — Active Rust firmware workspace:
-  - `pico/app/` (`tATA-pico`) — RP2040/RP2350 binary (`embassy-rp`, `embassy-executor`, `atat`, `sequential-storage`, `defmt`).
-  - `pico/pico-lib/` — `#![no_std]` library containing SIM868 AT drivers, URC definitions, UCS2 SMS encoding, Protobuf protocol (`protocol.rs`), persistence (`store.rs`), and `Service` business logic.
+  - `pico/app/` (`tATA-pico`) — RP2040/RP2350 binary (`embassy-rp`, `embassy-executor`, `embassy-usb`, `atat`, `sequential-storage`, `defmt`).
+  - `pico/pico-lib/` — `#![no_std]` library containing SIM868 AT drivers (`AT+CENG`, GNSS, SMS, calls), URC definitions, UCS2 SMS encoding, Protobuf protocol (`protocol.rs`), persistence (`store.rs`), and `Service` business logic.
 - `app/` — Kotlin / Jetpack Compose / MapLibre Android companion app (*tATA*, sideloaded APK, requires JDK 17–21 to build). See the `old-android-app` branch for the legacy Java/Google Maps app.
+- `scripts/` — Helper utilities, including [scripts/cell_locate.py](scripts/cell_locate.py) for resolving human-readable `Cells: ...` SMS replies via beaconDB / OpenCelliD.
 - `docs/` — Helper script (`download-pdfs.sh`) to fetch SIM800/SIM868 reference PDFs (gitignored via `docs/.gitignore`).
 
 ## Documentation

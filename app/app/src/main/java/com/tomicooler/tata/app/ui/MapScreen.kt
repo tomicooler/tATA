@@ -240,13 +240,19 @@ fun MapScreen(
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
+        val baseCarTitle = selectedDevice?.name?.ifBlank { null }
+            ?: stringResource(R.string.car_marker_title)
+        val carTitle = if (selectedDevice?.carLocation?.isCellEstimate == true) {
+            "$baseCarTitle (cell)"
+        } else {
+            baseCarTitle
+        }
         MapLibreContainer(
             styleUrl = mapStyleUrl,
             selectedDeviceId = selectedDevice?.id,
             carLocation = selectedDevice?.carLocation,
             parkLocation = selectedDevice?.parkLocation,
-            carTitle = selectedDevice?.name?.ifBlank { null }
-                ?: stringResource(R.string.car_marker_title),
+            carTitle = carTitle,
             parkTitle = stringResource(R.string.park_marker_title),
             phoneLocation = phoneLocation,
             locationLookupDone = locationLookupDone,
@@ -671,8 +677,9 @@ private fun StatusCard(device: DeviceState?, modifier: Modifier = Modifier) {
             device.carLocation?.let { car ->
                 val pct = (car.battery * 100f).toInt().coerceIn(0, 100)
                 val acc = car.accuracyMeters.toInt()
+                val suffix = if (car.isCellEstimate) " (cell)" else ""
                 Text(
-                    text = "Battery $pct% · ±${acc}m",
+                    text = "Battery $pct% · ±${acc}m$suffix",
                     style = MaterialTheme.typography.labelLarge,
                 )
             }
