@@ -3,7 +3,6 @@ use atat::atat_derive::AtatUrc;
 use atat::heapless_bytes::Bytes;
 
 use crate::call::ClipUrc;
-use crate::network::EnterPinReadResponse;
 use crate::sms::NewMessageIndicationUrc;
 
 // 18.1 CME ERROR
@@ -20,10 +19,11 @@ pub struct DeactResponse {
 
 // 18.3 Summary of Unsolicited Result Codes
 // All URCs must be defined (https://github.com/FactbirdHQ/atat/issues/149#issuecomment-1538193692)
+// NOTE: Do NOT register `+CPIN` here — `atat`'s `AtDigester` matches URCs before command
+// responses, so a `+CPIN` URC steals the `+CPIN: READY` line from `AT+CPIN?` replies and
+// leaves an empty `OK` payload (causing `Error::Parse`).
 #[derive(Clone, AtatUrc)]
 pub enum Urc {
-    #[at_urc("+CPIN")]
-    EnterPinReadResponse(EnterPinReadResponse),
     #[at_urc("RING")]
     Ring,
     #[at_urc("NO CARRIER")]
@@ -64,4 +64,21 @@ pub enum Urc {
     ClipUrc(ClipUrc),
     #[at_urc("+CMTI")]
     NewMessageIndicationUrc(NewMessageIndicationUrc),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use atat::Parser;
+    use atat::digest::ParseError;
+
+    #[test]
+    fn test_cpin_response_is_not_matched_as_urc() {
+        assert_eq!(
+            <Urc as Parser>::parse(b"\r\n+CPIN: READY\r\n\r\nOK\r\n"),
+            Err(ParseError::NoMatch)
+        );
+        assert!(<Urc as Parser>::parse(b"\r\nCall Ready\r\n").is_ok());
+        assert!(<Urc as Parser>::parse(b"\r\n+CMTI: \"SM\",1\r\n").is_ok());
+    }
 }
