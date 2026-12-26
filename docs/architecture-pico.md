@@ -1,0 +1,136 @@
+# Pico Firmware Architecture (`pico/`)
+
+The tATA Protector firmware is a `#![no_std]` (with `alloc`) async Rust application targeting **Raspberry Pi Pico (RP2040, default)** and **Raspberry Pi Pico 2 (RP2350)** paired with a **Waveshare Pico-SIM868 GSM/GPRS/GNSS** module.
+
+## Crate & Module Layout
+
+```text
+pico/
+├── Cargo.toml                 # Workspace (Rust edition 2024, resolver = "3")
+├── app/                       # Binary crate (`tATA-pico`, target-only, test = false)
+│   ├── build.rs               # Selects memory-rp2040.x or memory-rp2350.x + linker args
+│   ├── memory-rp2040.x        # 2 MiB flash; last 64 KiB reserved as STORAGE
+│   ├── memory-rp2350.x        # 4 MiB flash; last 64 KiB reserved as STORAGE
+│   └── src/
+│       ├── main.rs            # Hardware init, Embassy tasks, FlashStore, BoardClock, HardFault
+│       └── logger.rs          # Dual defmt global logger (SEGGER RTT + USB CDC-ACM)
+└── pico-lib/                  # Host-testable `#![no_std]` library crate
+    ├── build.rs               # Compiles ../proto/tata.proto via prost-build
+    └── src/
+        ├── at.rs              # PicoHW trait, NoResponse, test mocks (ClientMock, PicoMock)
+        ├── urc.rs             # All SIM868 Unsolicited Result Codes (atat::AtatUrc)
+        ├── network.rs         # AT sync, baud lock, SIM/CREG wait, AT+CLTS/AT+CCLK/AT&W
+        ├── call.rs            # Audio routing, mic gain/bias, +CLIP, dial/answer/hangup
+        ├── sms.rs             # UCS2 text-mode SMS init, read, send, delete, pruning
+        ├── gps.rs             # GNSS power + AT+CGNSINF polling & UTC parsing
+        ├── gsm.rs             # AT+CENG (mode 3) serving/neighbor GSM cell tower query
+        ├── battery.rs         # AT+CBC battery charge level
+        ├── location.rs        # Location struct (lat/lon/accuracy/timestamp)
+        ├── hexstr.rs          # UTF-8 <-> UTF-16BE (UCS2) hex conversion
+        ├── protocol.rs        # Protobuf + base64url ($Tata/...) & human ($tATA/...) codec
+        ├── service.rs         # Service business logic, Configuration, DeviceStatus
+        ├── store.rs           # Store trait & versioned postcard encode/decode helpers
+        └── utils.rs           # Haversine distance, GSM timestamps, accuracy, logging wrapper
+```
+
+## Hardware Interface & Memory Map
+
+| Resource | RP2040 (Pico 1) | RP2350 (Pico 2) | Purpose |
+| :--- | :--- | :--- | :--- |
+| `PIN_0` / `PIN_1` | `UART0` TX / RX (`115200` baud) | `UART0` TX / RX (`115200` baud) | SIM868 AT command & URC link |
+| `PIN_14` | GPIO Output | GPIO Output | SIM868 `PWRKEY` power toggle |
+| `PIN_25` | GPIO Output | GPIO Output | Status LED (boot flashes, active event indicator) |
+| `PIN_26` + `ADC_TEMP_SENSOR` | `ADC` | `ADC` | Diagnostic pin & die temperature logging |
+| `USB` (`USBCTRL_IRQ`) | USB FS Device | USB FS Device | USB CDC-ACM `defmt` log streaming (`/dev/ttyACM0`) |
+| Board Clock | `RTC` (`RTC_IRQ`) | `POWMAN` `AonTimer` (`POWMAN_IRQ_TIMER`) | Wall-clock UTC time & periodic wake-up alarms |
+| Watchdog | `WATCHDOG` (6 s timeout) | `WATCHDOG` (6 s timeout) | Fed every 2 s by `watchdog_task` |
+| Persistent Flash (`STORAGE`) | `0x101F0000..0x10200000` (64 KiB) | `0x103F0000..0x10400000` (64 KiB) | `sequential-storage` `MapStorage` for config & status |
+| Heap (`embedded-alloc`) | 4 KiB `LlffHeap` | 4 KiB `LlffHeap` | Small dynamic buffers (`prost` / `alloc::string::String`) |
+
+## Runtime Task Architecture
+
+All tasks run cooperatively on a single `embassy-executor` thread-mode executor:
+
+```mermaid
+flowchart TB
+    subgraph Logging["Dual defmt Logger (logger.rs)"]
+        RTT["SEGGER RTT (_SEGGER_RTT, 1 KiB)"]
+        USBRing["Frame-atomic Ring (4 KiB)"]
+        USBDev["usb_device_task (embassy-usb)"]
+        USBCDC["usb_cdc_task (CDC-ACM, DTR-gated)"]
+        USBRing --> USBCDC
+    end
+
+    subgraph Modem["SIM868 UART0 + atat"]
+        UART_RX["BufferedUartRx (512 B)"]
+        UART_TX["ReliableUartTx (1 KiB TX_BUF)"]
+        Ingress["ingress_task (atat::Ingress)"]
+        URCChan["URC_CHANNEL (PubSub, cap 16)"]
+        Filter["urc_filter_task"]
+        ActionQ["URC_EVENTS (Channel, cap 8)"]
+        UART_RX --> Ingress
+        Ingress --> URCChan --> Filter --> ActionQ
+    end
+
+    WD["watchdog_task (feeds every 2 s)"]
+    Main["main task (select3: alarm | URC_EVENTS | call_timeout)"]
+    Flash["FlashStore (64 KiB MapStorage)"]
+
+    ActionQ --> Main
+    Main --> UART_TX
+    Main --> Flash
+```
+
+### Key Reliability Mechanisms
+
+1. **`ReliableUartTx` (`pico/app/src/main.rs`):** Wraps `embassy_rp::uart::BufferedUartTx` with a 10 ms `with_timeout` loop that re-pends `UART0_IRQ` via `NVIC::pend` if `write` or `flush` stalls. This works around an `embassy-rp` 0.10 PL011 TX ring-buffer wrap-around stall when the tail slice before wrap is `< 16` bytes (below the hardware TX FIFO half-full threshold). `TX_BUF` is 1024 bytes so even maximum-size UCS2-hex SMS payloads fit in one write.
+2. **`urc_filter_task` & post-init subscription:** `URC_CHANNEL` is subscribed **after** `service.init()` completes, and `urc_filter_task` continuously drains `URC_CHANNEL` and forwards only actionable URCs (`+CLIP`, `+CMTI`, `NO CARRIER`, `BUSY`, `NO ANSWER`, `NO DIALTONE`) into bounded `URC_EVENTS` via `try_send`. This prevents a burst of `RING`s during a long GPS poll from filling `URC_CHANNEL` and deadlocking `ingress_task`.
+3. **Strict URC vs. response separation (`urc.rs`):** Every modem URC is declared in `urc::Urc`, including `AT+CLTS=1` NITZ URCs (`*PSNWID`, `*PSUTTZ`, `+CTZV`, `DST`). Commands whose reply prefix would collide with `atat`'s URC-first matching (`+CPIN`, `+CENG`) are intentionally **not** registered in `Urc`.
+4. **Reset diagnostics & HardFault handler:** At boot, `log_reset_reason` logs the hardware watchdog and chip-reset register flags (`VREG_AND_CHIP_RESET` on RP2040, `POWMAN` on RP2350). A custom `#[exception] unsafe fn HardFault` logs `pc`, `lr`, `xpsr`, `msp`, and `r0..r3, r12` via `defmt::error!`.
+
+## Dual `defmt` Logger (`pico/app/src/logger.rs`)
+
+Instead of `defmt-rtt`, the binary provides its own `#[defmt::global_logger]` that mirrors every `rzcobs`-encoded `defmt` frame to two outputs simultaneously:
+
+- **SEGGER RTT:** Exports `_SEGGER_RTT` in SRAM with `.data.defmt-rtt.NAME` (`"defmt\0"`, kept in RAM so it remains readable while XIP flash is disabled during flash writes) and `.uninit.defmt-rtt.BUFFER` (1 KiB). Non-blocking when no debugger is attached; switches to blocking only when `probe-rs` sets `MODE_BLOCK_IF_FULL`.
+- **USB CDC-ACM (`/dev/ttyACM0`):** Stages each `defmt` frame into a 4 KiB power-of-two ring buffer and commits atomically on `end_frame` (dropping whole frames on overflow so `rzcobs` framing never corrupts). `usb_cdc_task` waits for USB enumeration and host DTR, drains frames with Zero-Length Packet (ZLP) termination on 64-byte boundaries, and discards host-to-device RX packets (e.g. Linux `ModemManager` probes). `embassy-usb` is built with `default-features = false` and without the `defmt` feature to prevent log feedback loops.
+
+## Persistent Storage (`store.rs` & `FlashStore`)
+
+- Uses `sequential-storage` `MapStorage` over the last 64 KiB of internal flash (`KEY_CONFIG = 0`, `KEY_STATUS = 1`).
+- Each record is serialized with `postcard` wrapped in a `version: u8` header (`CONFIG_SCHEMA_VERSION = 3`, `STATUS_SCHEMA_VERSION = 1`).
+- On blank flash, corrupt data, or schema version mismatch, defaults are loaded and persisted automatically (normal reflashes preserve stored config/status; a full-chip erase resets everything).
+
+## Boot Sequence & Clock Synchronization
+
+1. **USB & Watchdog:** Initializes `embassy-rp`, spawns USB CDC logger tasks (so `/dev/ttyACM0` enumerates during the 2 s startup delay), logs reset reason, and starts the 6 s watchdog.
+2. **Modem network init (`network::init`):**
+   - Probes `AT` (calling `GP14` `PWRKEY` power-on only if unresponsive — keeping an already-running SIM868 alive across warm Pico reboots).
+   - Disables echo (`ATE0`), locks `115200` baud (`AT+IPR=115200`), ensures full RF (`AT+CFUN=1`), checks `AT+CSCLK?`.
+   - Checks `AT+CLTS?`; if `0`, enables `AT+CLTS=1` and persists it to SIM868 NVRAM once via `AT&W` so future cold boots sync the modem RTC from GSM NITZ broadcasts on registration.
+   - Waits for `AT+CPIN?` (`READY`) and voice/SMS registration (`AT+CREG?` = `1` home or `5` roaming).
+3. **Call & SMS init:** Configures `AT+CLIP=1`, audio channel/mic gain/bias (`call::init`), UCS2 text-mode SMS (`AT+CMGF=1`, `AT+CSCS="UCS2"`, `AT+CNMI=...`), and prunes old SIM SMS messages above `keep_n_sms`.
+4. **Instant RTC sync (`Service::init`):** Reads `AT+CCLK?` from the SIM868 (~10 ms). If valid (`>= 2024-01-01T00:00:00Z`), sets `BoardClock`. Otherwise RTC sync is deferred without blocking boot — keeping `bootcall` latency low indoors — and automatically syncs on the first subsequent GPS fix (which also writes back to `AT+CCLK` for warm-reboot persistence) or incoming unread SMS (using the carrier SMSC timestamp).
+5. **Optional `bootcall`:** If `call_after_boot` is enabled and `phone_number` is non-empty, dials the paired number (with a 5-minute active-call timeout).
+
+## Main Event Loop & Business Logic (`service.rs`)
+
+The main loop uses `select3(clock.wait_for_alarm(), URC_EVENTS.receive(), call_timeout)`:
+
+- **Periodic alarm (`BoardClock`):** Both RP2040 (`Rtc` with full `DateTimeFilter`) and RP2350 (`AonTimer`) track `alarm_target_ms`, support intervals from `60` s up to `86400` s (24 h), and shift pending alarms cleanly whenever `set_time_millis` adjusts the clock.
+  - When `service_enabled` is `true`, calls `update_battery()` then `refresh()`.
+- **Battery monitoring (`update_battery`):** Reads `AT+CBC`. If `< 25%`, `battery_alerts` is `true`, and `phone_number` is non-empty, sends a rate-limited SMS (at most once every 3 hours) **only when `is_valid_unix_millis(rtc_now_millis())` is true** — preventing SMS spam during brownout reboot loops when the RTC is unsynced.
+- **Location refresh (`refresh`):**
+  1. Powers GNSS on (`AT+CGNSPWR=1`), polls `AT+CGNSINF` up to `locator_poll_count` times (default `60`, range `1..=300`, ~1 s each), breaks immediately on first valid fix, and powers GNSS off (`AT+CGNSPWR=0`).
+  2. **If GPS gets a fix:** clears `last_cells`, syncs `BoardClock` + SIM868 `AT+CCLK` if drift > 60 s, estimates accuracy (`2.5 * pdop`) and widens it via `(acc / 0.68)^1.15` to reduce false theft alarms, then updates parking/theft state:
+     - **Parked (`park_location` set):** If distance to park zone exceeds `new.accuracy + park.accuracy` → **Car Theft Detected**: sends Protobuf theft alert (if `debug_alerts`), clears park zone, and calls `phone_number`. Otherwise, if accuracy significantly improved (`max(new.accuracy * 2, 150 m) < park.accuracy`), refines `park_location`.
+     - **Not parked (`detect_parking` enabled):** Tracks `last_big_location_change`; once stationary within accuracy bounds for `>= 25` minutes, sets `park_location` (minimum 150 m radius) and sends `ParkingDetected`.
+  3. **If GPS has no fix:** queries raw serving + strongest neighboring GSM cell towers locally via `AT+CENG=3` → `AT+CENG?` → `AT+CENG=0` (`gsm::get_cell_towers`, **zero GPRS/mobile data required**). Stores up to 6 cells in memory (`last_cells`) to include in status SMS replies.
+- **SMS handling (`handle_sms`):**
+  - Decodes UCS2 incoming SMS via `AT+CMGR`, syncs unsynced RTC from the SMSC timestamp, routes `$Tata/<base64url>` (`TataCommand`), `$tATA/config/<pw>/...` (atomic key-value update), or `$tATA/<cmd>/<pw>` (human commands), then prunes old messages via `prune_old_sms`.
+  - Outgoing `$Tata/...` status SMS caps `cell_towers` to at most 3 towers and trims trailing neighbors if needed to stay `<= 125` chars (`<= 501` UCS2-hex bytes, safely below SIM868's 512-byte line limit). `send_sms` aborts `AtSMSData` if `AtSMSSend` (`AT+CMGS`) fails to return the `> ` prompt.
+- **Incoming calls (`+CLIP`):** `ClipUrc.type_` is parsed as `u8` (supporting withheld `128` and non-standard carrier address types). If `phone_number` is non-empty and matches the caller, waits 2 s, answers (`ATA`), and starts the 5-minute call timer; otherwise hangs up immediately (`ATH`).
+
+## Host Testing Architecture
+
+Because `pico/app` is Cortex-M target-only (`test = false`), all modem drivers, protocol codecs, storage serialization, and `Service` business logic live in `pico-lib` generic over `T: atat::asynch::AtatClient`, `U: PicoHW`, and `S: Store`. Host tests (`cd pico/pico-lib && cargo test`) use `ClientMock`, `PicoMock`, `StoreMock`, and `tokio::test` to exercise full async flows deterministically without hardware.
