@@ -57,7 +57,7 @@ On first boot (blank flash), tATA saves these default settings:
 
 > **SIM & empty alert number:** Disable the PIN lock on the SIM card before inserting it into the Pico-SIM868. Leaving `phone` empty is a valid state: boot calls, theft calls, low-battery/debug alerts, and auto-answering incoming calls stay disabled until an alert phone number is configured, while SMS commands still work and reply to the sender.
 
-> **Tip — Car ignition-on detection:** The **call after boot** (`bootcall`) feature can be used to detect when the car's ignition is turned on. If the Pico is powered/charged from a switched 12 V / USB outlet that only supplies power while the ignition is on, starting to charge reboots the Pico and automatically triggers the boot call to your configured alert phone number.
+> **Tip — Car ignition-on detection:** The **call after boot** (`bootcall`) feature can be used to detect when the car's ignition is turned on. If the Pico is powered/charged from a switched 12 V / USB outlet that only supplies power while the ignition is on, starting to charge reboots the Pico and automatically triggers the boot call to your configured alert phone number. To avoid getting billed on the tracker SIM when you decline or miss a boot call, disable voicemail and on-device auto-answering features on your phone (for example, on Google Pixel: **Phone → Settings → Take a Message → Off**).
 
 Configuration and device status persist across reboots and normal reflashes in the last 64 KiB of flash. Performing a full-chip erase resets everything back to defaults.
 
