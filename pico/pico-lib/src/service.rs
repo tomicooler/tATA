@@ -635,7 +635,9 @@ impl Service {
     ) {
         info!("Service: trying to update location");
 
-        let new_location = gps::get_gps_location(client, pico, self.cfg.locator_poll_count).await;
+        let min_ts = self.status.location.map(|l| l.unix_timestamp_millis);
+        let new_location =
+            gps::get_gps_location(client, pico, self.cfg.locator_poll_count, min_ts).await;
         let Some(mut new_location) = new_location else {
             // No GPS fix: capture serving + neighboring GSM cell towers via AT+CENG
             // (zero mobile data required) so status replies can still provide a cell estimate.
