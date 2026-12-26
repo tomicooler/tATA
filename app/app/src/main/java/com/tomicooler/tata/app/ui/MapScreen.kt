@@ -262,7 +262,7 @@ fun MapScreen(
             baseCarTitle
         }
         MapLibreContainer(
-            styleUrl = mapStyleUrl,
+            styleUrl = if (state.isLoaded) mapStyleUrl else null,
             selectedDeviceId = selectedDevice?.id,
             carLocation = selectedDevice?.carLocation,
             parkLocation = selectedDevice?.parkLocation,
@@ -417,7 +417,11 @@ fun MapScreen(
                         val uri = Uri.parse(
                             "geo:${car.latitude},${car.longitude}?q=${car.latitude},${car.longitude}($label)",
                         )
-                        context.startActivity(Intent(Intent.ACTION_VIEW, uri))
+                        try {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, uri))
+                        } catch (_: ActivityNotFoundException) {
+                            Toast.makeText(context, "No maps app available", Toast.LENGTH_SHORT).show()
+                        }
                     },
                 )
                 FloatingMapIconButton(
@@ -727,7 +731,7 @@ private fun StatusCard(device: DeviceState?, modifier: Modifier = Modifier) {
 @Suppress("DEPRECATION")
 @Composable
 private fun MapLibreContainer(
-    styleUrl: String,
+    styleUrl: String?,
     selectedDeviceId: String?,
     carLocation: CarState?,
     parkLocation: ParkState?,
@@ -738,40 +742,106 @@ private fun MapLibreContainer(
     pendingCenterDeviceId: String?,
     pendingCenterSeq: Int,
     onDeviceCentered: () -> Unit,
-    onMapReady: (MapLibreMap) -> Unit,
+    onMapReady: (MapLibreMap?) -> Unit,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val mapView = remember { MapView(context) }
+    // MapLibre requires onCreate() to run before getMapAsync().
+    val mapView = remember { MapView(context).apply { onCreate(null) } }
     var map by remember { mutableStateOf<MapLibreMap?>(null) }
     var mapStyle by remember { mutableStateOf<Style?>(null) }
     var appliedStyleUrl by remember { mutableStateOf<String?>(null) }
     var initialCameraSet by remember { mutableStateOf(false) }
+    var isDestroyed by remember { mutableStateOf(false) }
 
     DisposableEffect(lifecycleOwner, mapView) {
+        var started = false
+        var resumed = false
+
         val observer = LifecycleEventObserver { _, event ->
+            if (isDestroyed) return@LifecycleEventObserver
             when (event) {
-                Lifecycle.Event.ON_CREATE -> mapView.onCreate(null)
-                Lifecycle.Event.ON_START -> mapView.onStart()
-                Lifecycle.Event.ON_RESUME -> mapView.onResume()
-                Lifecycle.Event.ON_PAUSE -> mapView.onPause()
-                Lifecycle.Event.ON_STOP -> mapView.onStop()
-                Lifecycle.Event.ON_DESTROY -> mapView.onDestroy()
+                Lifecycle.Event.ON_START -> {
+                    if (!started) {
+                        mapView.onStart()
+                        started = true
+                    }
+                }
+                Lifecycle.Event.ON_RESUME -> {
+                    if (!started) {
+                        mapView.onStart()
+                        started = true
+                    }
+                    if (!resumed) {
+                        mapView.onResume()
+                        resumed = true
+                    }
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    if (resumed) {
+                        mapView.onPause()
+                        resumed = false
+                    }
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    if (resumed) {
+                        mapView.onPause()
+                        resumed = false
+                    }
+                    if (started) {
+                        mapView.onStop()
+                        started = false
+                    }
+                }
+                Lifecycle.Event.ON_DESTROY -> {
+                    isDestroyed = true
+                    mapStyle = null
+                    map = null
+                    onMapReady(null)
+                    if (resumed) {
+                        mapView.onPause()
+                        resumed = false
+                    }
+                    if (started) {
+                        mapView.onStop()
+                        started = false
+                    }
+                    mapView.onDestroy()
+                }
                 else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+            if (!isDestroyed) {
+                isDestroyed = true
+                mapStyle = null
+                map = null
+                onMapReady(null)
+                if (resumed) {
+                    mapView.onPause()
+                    resumed = false
+                }
+                if (started) {
+                    mapView.onStop()
+                    started = false
+                }
+                mapView.onDestroy()
+            }
         }
     }
 
-    // Load or switch the MapLibre style (light/dark) and re-attach accuracy & phone location layers.
+    // Load or switch the MapLibre style (light/dark) once DataStore has loaded the saved preference.
     LaunchedEffect(map, styleUrl) {
         val libreMap = map ?: return@LaunchedEffect
-        if (appliedStyleUrl == styleUrl) return@LaunchedEffect
-        appliedStyleUrl = styleUrl
-        libreMap.setStyle(styleUrl) { loadedStyle ->
+        val targetUrl = styleUrl ?: return@LaunchedEffect
+        if (isDestroyed || appliedStyleUrl == targetUrl) return@LaunchedEffect
+        appliedStyleUrl = targetUrl
+        // Clear mapStyle immediately because setStyle() invalidates the previous Style instance.
+        mapStyle = null
+        libreMap.setStyle(targetUrl) { loadedStyle ->
+            if (isDestroyed || !loadedStyle.isFullyLoaded) return@setStyle
             ensureAccuracyCircleLayers(loadedStyle)
             ensurePhoneLocationLayers(loadedStyle)
             mapStyle = loadedStyle
@@ -781,6 +851,7 @@ private fun MapLibreContainer(
     // Keep the car (blue) and park (green) accuracy circles synced with device state & map style.
     LaunchedEffect(mapStyle, selectedDeviceId, carLocation, parkLocation) {
         val style = mapStyle ?: return@LaunchedEffect
+        if (isDestroyed || !style.isFullyLoaded) return@LaunchedEffect
         updateAccuracyCircles(style, carLocation, parkLocation)
     }
 
@@ -788,6 +859,7 @@ private fun MapLibreContainer(
     LaunchedEffect(mapStyle, phoneLocation) {
         val style = mapStyle ?: return@LaunchedEffect
         val coords = phoneLocation ?: return@LaunchedEffect
+        if (isDestroyed || !style.isFullyLoaded) return@LaunchedEffect
         updatePhoneLocationDot(style, coords)
     }
 
@@ -795,8 +867,8 @@ private fun MapLibreContainer(
     LaunchedEffect(map, phoneLocation) {
         val libreMap = map ?: return@LaunchedEffect
         val coords = phoneLocation ?: return@LaunchedEffect
-        if (!initialCameraSet) {
-            zoomToPhoneRadius(mapView, libreMap, coords)
+        if (!isDestroyed && !initialCameraSet) {
+            zoomToPhoneRadius(mapView, libreMap, coords) { isDestroyed }
             initialCameraSet = true
         }
     }
@@ -804,7 +876,9 @@ private fun MapLibreContainer(
     // If phone location isn't available (permission denied or no fix), fall back to selected device.
     LaunchedEffect(map, locationLookupDone, phoneLocation, carLocation, parkLocation) {
         val libreMap = map ?: return@LaunchedEffect
-        if (initialCameraSet || !locationLookupDone || phoneLocation != null) return@LaunchedEffect
+        if (isDestroyed || initialCameraSet || !locationLookupDone || phoneLocation != null) {
+            return@LaunchedEffect
+        }
         val target = carLocation?.let { LatLng(it.latitude, it.longitude) }
             ?: parkLocation?.let { LatLng(it.latitude, it.longitude) }
         if (target != null) {
@@ -817,7 +891,7 @@ private fun MapLibreContainer(
     LaunchedEffect(map, pendingCenterDeviceId, pendingCenterSeq, selectedDeviceId, carLocation, parkLocation) {
         val libreMap = map ?: return@LaunchedEffect
         val targetId = pendingCenterDeviceId ?: return@LaunchedEffect
-        if (selectedDeviceId != targetId) return@LaunchedEffect
+        if (isDestroyed || selectedDeviceId != targetId) return@LaunchedEffect
         val target = carLocation?.let { LatLng(it.latitude, it.longitude) }
             ?: parkLocation?.let { LatLng(it.latitude, it.longitude) }
         if (target != null) {
@@ -831,39 +905,47 @@ private fun MapLibreContainer(
         factory = {
             mapView.apply {
                 getMapAsync { libreMap ->
-                    map = libreMap
-                    onMapReady(libreMap)
+                    if (!isDestroyed) {
+                        map = libreMap
+                        onMapReady(libreMap)
+                    }
                 }
             }
         },
         update = {
             val libreMap = map ?: return@AndroidView
-            // Reference selectedDeviceId and mapStyle so switching devices or themes refreshes markers.
+            val currentStyle = mapStyle
+            if (isDestroyed || currentStyle == null || !currentStyle.isFullyLoaded) {
+                return@AndroidView
+            }
+            // Reference selectedDeviceId so switching devices refreshes markers.
             @Suppress("UNUSED_VARIABLE")
             val deviceId = selectedDeviceId
-            @Suppress("UNUSED_VARIABLE")
-            val currentStyle = mapStyle
             libreMap.clear()
 
             parkLocation?.let { park ->
-                val center = LatLng(park.latitude, park.longitude)
-                libreMap.addMarker(
-                    MarkerOptions()
-                        .position(center)
-                        .title(parkTitle)
-                        .snippet("Radius ${park.accuracyMeters.toInt()} m"),
-                )
+                if (park.latitude.isFinite() && park.longitude.isFinite()) {
+                    val center = LatLng(park.latitude, park.longitude)
+                    libreMap.addMarker(
+                        MarkerOptions()
+                            .position(center)
+                            .title(parkTitle)
+                            .snippet("Radius ${park.accuracyMeters.toInt()} m"),
+                    )
+                }
             }
 
             carLocation?.let { car ->
-                val pos = LatLng(car.latitude, car.longitude)
-                val pct = (car.battery * 100f).toInt().coerceIn(0, 100)
-                libreMap.addMarker(
-                    MarkerOptions()
-                        .position(pos)
-                        .title(carTitle)
-                        .snippet("±${car.accuracyMeters.toInt()} m · Battery $pct%"),
-                )
+                if (car.latitude.isFinite() && car.longitude.isFinite()) {
+                    val pos = LatLng(car.latitude, car.longitude)
+                    val pct = (car.battery * 100f).toInt().coerceIn(0, 100)
+                    libreMap.addMarker(
+                        MarkerOptions()
+                            .position(pos)
+                            .title(carTitle)
+                            .snippet("±${car.accuracyMeters.toInt()} m · Battery $pct%"),
+                    )
+                }
             }
         },
         modifier = Modifier.fillMaxSize(),
@@ -871,6 +953,7 @@ private fun MapLibreContainer(
 }
 
 private fun ensureAccuracyCircleLayers(style: Style) {
+    if (!style.isFullyLoaded) return
     val carBlue = android.graphics.Color.rgb(33, 150, 243)
     val parkGreen = android.graphics.Color.rgb(67, 160, 71)
 
@@ -922,9 +1005,15 @@ private fun updateAccuracyCircles(
     carLocation: CarState?,
     parkLocation: ParkState?,
 ) {
+    if (!style.isFullyLoaded) return
     ensureAccuracyCircleLayers(style)
     val parkSource = style.getSourceAs<GeoJsonSource>(PARK_ACCURACY_SOURCE_ID)
-    if (parkLocation != null && parkLocation.accuracyMeters > 0f) {
+    if (parkLocation != null &&
+        parkLocation.latitude.isFinite() &&
+        parkLocation.longitude.isFinite() &&
+        parkLocation.accuracyMeters.isFinite() &&
+        parkLocation.accuracyMeters > 0f
+    ) {
         parkSource?.setGeoJson(
             circleGeoJsonPolygon(
                 center = LatLng(parkLocation.latitude, parkLocation.longitude),
@@ -936,7 +1025,12 @@ private fun updateAccuracyCircles(
     }
 
     val carSource = style.getSourceAs<GeoJsonSource>(CAR_ACCURACY_SOURCE_ID)
-    if (carLocation != null && carLocation.accuracyMeters > 0f) {
+    if (carLocation != null &&
+        carLocation.latitude.isFinite() &&
+        carLocation.longitude.isFinite() &&
+        carLocation.accuracyMeters.isFinite() &&
+        carLocation.accuracyMeters > 0f
+    ) {
         carSource?.setGeoJson(
             circleGeoJsonPolygon(
                 center = LatLng(carLocation.latitude, carLocation.longitude),
@@ -961,6 +1055,7 @@ private fun circleGeoJsonPolygon(
 }
 
 private fun ensurePhoneLocationLayers(style: Style) {
+    if (!style.isFullyLoaded) return
     if (style.getSource(PHONE_LOCATION_SOURCE_ID) == null) {
         style.addSource(GeoJsonSource(PHONE_LOCATION_SOURCE_ID))
     }
@@ -987,6 +1082,7 @@ private fun ensurePhoneLocationLayers(style: Style) {
 }
 
 private fun updatePhoneLocationDot(style: Style, coords: PhoneCoordinates) {
+    if (!style.isFullyLoaded) return
     ensurePhoneLocationLayers(style)
     val source = style.getSourceAs<GeoJsonSource>(PHONE_LOCATION_SOURCE_ID) ?: return
     source.setGeoJson(Point.fromLngLat(coords.longitude, coords.latitude))
@@ -996,6 +1092,7 @@ private fun zoomToPhoneRadius(
     mapView: MapView,
     libreMap: MapLibreMap,
     coords: PhoneCoordinates,
+    isDestroyed: () -> Boolean,
 ) {
     val box = PhoneLocationProvider.boundingBoxForRadius(
         latitude = coords.latitude,
@@ -1007,10 +1104,9 @@ private fun zoomToPhoneRadius(
         .include(LatLng(box.south, box.west))
         .build()
 
-    if (mapView.width > 0 && mapView.height > 0) {
-        libreMap.moveCamera(CameraUpdateFactory.newLatLngBounds(bounds, 0))
-    } else {
-        mapView.post {
+    fun applyZoom() {
+        if (isDestroyed() || !mapView.isAttachedToWindow) return
+        try {
             if (mapView.width > 0 && mapView.height > 0) {
                 libreMap.moveCamera(CameraUpdateFactory.newLatLngBounds(bounds, 0))
             } else {
@@ -1021,20 +1117,29 @@ private fun zoomToPhoneRadius(
                     ),
                 )
             }
+        } catch (_: Exception) {
         }
+    }
+
+    if (mapView.width > 0 && mapView.height > 0) {
+        applyZoom()
+    } else {
+        mapView.post { applyZoom() }
     }
 }
 
 private fun circlePolygon(center: LatLng, radiusMeters: Double, points: Int = 64): List<LatLng> {
+    if (!center.latitude.isFinite() || !center.longitude.isFinite()) return emptyList()
+    val safeRadius = radiusMeters.coerceIn(1.0, 500_000.0)
     val earthRadius = 6_371_000.0
     val latRad = Math.toRadians(center.latitude)
     val lonRad = Math.toRadians(center.longitude)
-    val angDist = radiusMeters / earthRadius
+    val angDist = safeRadius / earthRadius
     return (0 until points).map { i ->
         val bearing = 2.0 * Math.PI * i / points
-        val pLat = asin(
-            sin(latRad) * cos(angDist) + cos(latRad) * sin(angDist) * cos(bearing),
-        )
+        val sinLat = (sin(latRad) * cos(angDist) + cos(latRad) * sin(angDist) * cos(bearing))
+            .coerceIn(-1.0, 1.0)
+        val pLat = asin(sinLat)
         val pLon = lonRad + atan2(
             sin(bearing) * sin(angDist) * cos(latRad),
             cos(angDist) - sin(latRad) * sin(pLat),

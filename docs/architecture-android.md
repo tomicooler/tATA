@@ -77,7 +77,7 @@ flowchart LR
 
 ## Cell-Tower Geolocation (`BeaconDbClient.kt`)
 
-- Uses standard library `java.net.HttpURLConnection` (10 s connect/read timeout, no third-party HTTP dependencies) to `POST` GSM `cellTowers` JSON to `https://api.beacondb.net/v1/geolocate` (MLS/Ichnaea-compatible, free, no API key required).
+- Uses standard library `java.net.HttpURLConnection` (3.5 s connect / 4 s read timeout, bounded to 6 s inside `SmsReceiver.goAsync` to stay well under Android's 10 s broadcast limit, with no third-party HTTP dependencies) to `POST` GSM `cellTowers` JSON to `https://api.beacondb.net/v1/geolocate` (MLS/Ichnaea-compatible, free, no API key required).
 - Serialization and JSON parsing are implemented in pure Kotlin (not `org.json`) so they run identically in JVM unit tests and on Android.
 - Raw `accuracy` from beaconDB is displayed directly without additional widening and labeled `(cell)` in the status card and car marker.
 

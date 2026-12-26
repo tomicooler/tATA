@@ -23,12 +23,16 @@ class SmsSender(private val context: Context) {
             SmsManager.getDefault()
         } ?: return false
 
-        val parts = manager.divideMessage(message)
-        if (parts.size <= 1) {
-            manager.sendTextMessage(phoneNumber, null, message, null, null)
-        } else {
-            manager.sendMultipartTextMessage(phoneNumber, null, parts, null, null)
+        return try {
+            val parts = manager.divideMessage(message)
+            if (parts.size <= 1) {
+                manager.sendTextMessage(phoneNumber, null, message, null, null)
+            } else {
+                manager.sendMultipartTextMessage(phoneNumber, null, parts, null, null)
+            }
+            true
+        } catch (_: Exception) {
+            false
         }
-        return true
     }
 }

@@ -16,6 +16,7 @@ import com.tomicooler.tata.proto.ProtectorEvent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 class SmsReceiver : BroadcastReceiver() {
 
@@ -55,7 +56,9 @@ class SmsReceiver : BroadcastReceiver() {
                         ProtectorEvent.PayloadCase.STATUS -> {
                             prefs.applyStatusUpdate(device.id, event.status)
                             if (event.status.cellTowersList.isNotEmpty()) {
-                                val resolved = BeaconDbClient.geolocate(event.status.cellTowersList)
+                                val resolved = withTimeoutOrNull(6_000L) {
+                                    BeaconDbClient.geolocate(event.status.cellTowersList)
+                                }
                                 val battery = when {
                                     event.status.hasBattery() -> event.status.battery
                                     event.status.hasCarLocation() -> event.status.carLocation.battery
@@ -98,6 +101,9 @@ class SmsReceiver : BroadcastReceiver() {
                         ProtectorEvent.PayloadCase.PAYLOAD_NOT_SET, null -> Unit
                     }
                 }
+            } catch (_: Throwable) {
+                // Keep BroadcastReceiver resilient so a malformed intent or OEM telephony quirk
+                // never crashes the process or skips pendingResult.finish().
             } finally {
                 pendingResult.finish()
             }

@@ -38,22 +38,26 @@ fun rememberContactPhonePicker(
             ContactsContract.CommonDataKinds.Phone.NUMBER,
             ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
         )
-        context.contentResolver.query(contactUri, projection, null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val numberIndex = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
-                val nameIndex = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
-                val rawNumber = if (numberIndex >= 0) cursor.getString(numberIndex).orEmpty() else ""
-                val displayName = if (nameIndex >= 0) cursor.getString(nameIndex)?.trim() else null
-                val sanitized = sanitizePhoneNumber(rawNumber)
-                if (sanitized.isNotEmpty()) {
-                    onPicked(
-                        PickedContact(
-                            phoneNumber = sanitized,
-                            displayName = displayName?.ifEmpty { null },
-                        ),
-                    )
+        try {
+            context.contentResolver.query(contactUri, projection, null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val numberIndex = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                    val nameIndex = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
+                    val rawNumber = if (numberIndex >= 0) cursor.getString(numberIndex).orEmpty() else ""
+                    val displayName = if (nameIndex >= 0) cursor.getString(nameIndex)?.trim() else null
+                    val sanitized = sanitizePhoneNumber(rawNumber)
+                    if (sanitized.isNotEmpty()) {
+                        onPicked(
+                            PickedContact(
+                                phoneNumber = sanitized,
+                                displayName = displayName?.ifEmpty { null },
+                            ),
+                        )
+                    }
                 }
             }
+        } catch (_: Exception) {
+            Toast.makeText(context, "Could not read selected contact", Toast.LENGTH_SHORT).show()
         }
     }
 

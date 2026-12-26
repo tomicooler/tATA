@@ -85,9 +85,12 @@ object OwnPhoneNumberProvider {
                 if (idx >= 0) idx else Int.MAX_VALUE
             }
             for (info in ordered) {
-                @Suppress("DEPRECATION")
-                val sanitized = sanitizePhoneNumber(info.number.orEmpty())
-                if (sanitized.isNotEmpty()) return sanitized
+                try {
+                    @Suppress("DEPRECATION")
+                    val sanitized = sanitizePhoneNumber(info.number.orEmpty())
+                    if (sanitized.isNotEmpty()) return sanitized
+                } catch (_: SecurityException) {
+                }
             }
         }
 
