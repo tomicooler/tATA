@@ -201,6 +201,7 @@ cargo run
 probe-rs attach --chip RP2040 ../target/thumbv6m-none-eabi/debug/tATA-pico
 
 # full flash erase on Pico 1 (wipes firmware + stored config/status; resets to defaults on next boot)
+# Note: power-cycle the Pico while holding BOOTSEL first so the 6 s hardware watchdog stays off during erase
 probe-rs erase --chip RP2040
 cargo run
 
@@ -210,6 +211,7 @@ cargo run --target thumbv8m.main-none-eabihf --no-default-features --features rp
 probe-rs attach --chip RP2350 ../target/thumbv8m.main-none-eabihf/debug/tATA-pico
 
 # full flash erase on Pico 2 (wipes firmware + stored config/status; resets to defaults on next boot)
+# Note: power-cycle the Pico while holding BOOTSEL first so the 6 s hardware watchdog stays off during erase
 probe-rs erase --chip RP2350
 cargo run --target thumbv8m.main-none-eabihf --no-default-features --features rp2350
 ```
