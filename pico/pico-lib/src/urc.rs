@@ -81,4 +81,12 @@ mod tests {
         assert!(<Urc as Parser>::parse(b"\r\nCall Ready\r\n").is_ok());
         assert!(<Urc as Parser>::parse(b"\r\n+CMTI: \"SM\",1\r\n").is_ok());
     }
+
+    #[test]
+    fn test_clip_withheld_urc_parses() {
+        assert!(<Urc as Parser>::parse(b"\r\n+CLIP: \"\",128,\"\",0,\"\",1\r\n").is_ok());
+        assert!(
+            <Urc as Parser>::parse(b"\r\n+CLIP: \"+36301234567\",145,\"\",0,\"\",0\r\n").is_ok()
+        );
+    }
 }

@@ -85,20 +85,14 @@ pub enum ClipMode {
 #[derive(Debug, Clone, AtatResp, PartialEq, Default)]
 pub struct ClipUrc {
     pub number: String<30>,
-    pub type_: ClipType,
+    // 3GPP address type octet (e.g. 128=withheld/unknown, 129=unknown, 145=international,
+    // 161=national, 177=network-specific). Kept as u8 so non-standard/withheld values
+    // never fail URC parsing.
+    pub type_: u8,
     pub sub_addr: Option<String<30>>,
     pub sa_type: Option<i32>,
     pub alpha_id: Option<String<30>>,
     pub cli_validity: Option<ClipValidity>,
-}
-
-#[derive(Debug, Default, Format, Clone, PartialEq, AtatEnum)]
-pub enum ClipType {
-    #[default]
-    Unknown = 129,
-    National = 161,
-    International = 145,
-    NetworkSpecific = 177,
 }
 
 #[derive(Debug, Default, Format, Clone, PartialEq, AtatEnum)]
@@ -341,7 +335,7 @@ mod tests {
         assert_eq!(
             ClipUrc {
                 number: String::try_from("+36301234567").unwrap(),
-                type_: ClipType::International,
+                type_: 145,
                 sub_addr: Some(String::new()),
                 sa_type: Some(0),
                 alpha_id: Some(String::new()),
@@ -349,6 +343,18 @@ mod tests {
             },
             cmd.parse(Ok(b"+CLIP: \"+36301234567\",145,\"\",0,\"\",0\r\n"))
                 .unwrap()
+        );
+
+        assert_eq!(
+            ClipUrc {
+                number: String::new(),
+                type_: 128,
+                sub_addr: Some(String::new()),
+                sa_type: Some(0),
+                alpha_id: Some(String::new()),
+                cli_validity: Some(ClipValidity::Withheld),
+            },
+            cmd.parse(Ok(b"+CLIP: \"\",128,\"\",0,\"\",1\r\n")).unwrap()
         );
 
         // Known non-standard variant seen in some logs: +CLIP: "+36301234567",1,0,"",0
