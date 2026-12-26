@@ -10,10 +10,11 @@ A car anti-theft and GPS/GSM tracking firmware written in `#![no_std]` Rust for 
 
 - **Location tracking** — On-demand and periodic location fixes using GNSS (GPS/GLONASS), falling back to GSM base-station positioning (`AT+CLBS`) when GPS has no fix and an APN is configured.
 - **Parking & theft detection** — Detects when the car stays stationary for 25 minutes (or set manually via SMS), refines parking accuracy as better fixes arrive, and alerts by SMS + phone call if the car leaves the zone.
+- **Ignition-on detection (`bootcall`)** — Optionally calls the configured alert phone number on boot. When the Pico is wired to charge only while the car's ignition is on, applying charge power reboots the Pico and triggers the boot call.
 - **Microphone monitoring** — Auto-answers calls from the paired phone number (rejecting unknown callers), and can call you back on demand.
 - **Low battery alerts** — Sends an SMS alert when battery charge drops below 25% (rate-limited to once every 3 hours).
-- **Remote configuration & persistence** — Runtime configuration via SMS stored in RP2040 internal flash alongside device status (location, park zone, battery state).
-- **Companion Android app** — Modern Kotlin / Jetpack Compose / MapLibre app in `app/` communicating over URL-safe Base64 Protobuf SMS (`$Tata/...`), with a remote device configuration editor and no Google Maps API key required.
+- **Remote configuration & persistence** — Runtime configuration via SMS stored in internal flash alongside device status (location, park zone, battery state).
+- **Companion Android app** — Modern Kotlin / Jetpack Compose / MapLibre app in `app/` supporting multiple tracker devices over URL-safe Base64 Protobuf SMS (`$Tata/...`), with a remote device configuration editor and no Google Maps API key required.
 
 > The legacy Android app (*Watcher SMS*, 2014–2018) and its custom text serializer are preserved on the [`old-android-app`](https://github.com/tomicooler/tATA/tree/old-android-app) branch. An earlier C++ prototype with basic SIM868 interfacing is preserved on the [cpp-backup](https://github.com/tomicooler/tATA/tree/cpp-backup) branch.
 
@@ -24,7 +25,7 @@ flowchart LR
     Phone["Owner Phone / tATA App"] <-->|"SMS commands & replies / Voice calls"| Net["GSM Network"]
     Net <--> Modem["Pico-SIM868 (GSM/GPRS/GNSS)"]
     Sats["GNSS Satellites"] --> Modem
-    Modem <-->|"UART0 (AT & URCs) + GP14 PWRKEY"| Pico["Raspberry Pi Pico (RP2040)"]
+    Modem <-->|"UART0 (AT & URCs) + GP14 PWRKEY"| Pico["Raspberry Pi Pico (RP2040/RP2350)"]
     Pico <-->|"64 KiB MapStorage (postcard)"| Flash["Internal Flash (last 64 KiB)"]
 ```
 
@@ -38,7 +39,7 @@ flowchart LR
    - **Incoming SMS (`+CMTI`)**: parses `$Tata/<base64url>` (Protobuf commands from the Android app) or `$tATA/...` (human-readable commands), authenticates with the password, executes actions, persists changes, and replies by SMS.
    - **Incoming call (`+CLIP`)**: auto-answers after 2 s if the caller matches the configured `phone`; otherwise hangs up immediately.
 
-## First-Time Setup & Configuration
+## Default Configuration
 
 On first boot (blank flash), tATA saves these default settings:
 
@@ -54,7 +55,60 @@ On first boot (blank flash), tATA saves these default settings:
 | `bootcall` | Call paired phone after boot | `on` | `on` / `off` |
 | `keepsms` | Target number of SMS messages to keep | `20` | `1..=100` |
 
-> Disable the PIN lock on the SIM card before inserting it into the Pico-SIM868. Leaving `phone` empty is valid: boot calls, theft calls, low-battery/debug alerts, and auto-answering incoming calls stay disabled until an alert phone number is configured, while SMS commands still work and reply to the sender.
+> **SIM & empty alert number:** Disable the PIN lock on the SIM card before inserting it into the Pico-SIM868. Leaving `phone` empty is a valid state: boot calls, theft calls, low-battery/debug alerts, and auto-answering incoming calls stay disabled until an alert phone number is configured, while SMS commands still work and reply to the sender.
+
+> **Tip — Car ignition-on detection:** The **call after boot** (`bootcall`) feature can be used to detect when the car's ignition is turned on. If the Pico is powered/charged from a switched 12 V / USB outlet that only supplies power while the ignition is on, starting to charge reboots the Pico and automatically triggers the boot call to your configured alert phone number.
+
+Configuration and device status persist across reboots and normal reflashes in the last 64 KiB of flash. Performing a full-chip erase resets everything back to defaults.
+
+## tATA Android App
+
+The `app/` directory contains the companion Android app (*tATA*, Kotlin / Jetpack Compose / MapLibre), which communicates with the Pico firmware using compact versioned Protobuf SMS messages (`$Tata/<base64url>`, defined in [proto/tata.proto](proto/tata.proto)).
+
+### App Features
+
+- **Multi-device support** — Manage up to 5 tracker devices (each with a unique name, tracker SIM phone number, SMS password, and independent map/config state). Switch between trackers from the top dropdown selector, and tap **+** on the selector to add, edit, or delete devices (with a Contacts picker for phone numbers).
+- **Interactive MapLibre map** — Opens zoomed to a ~5 km radius around the phone's current location with a live blue location dot, a GPS recenter button, and a light/dark map theme switcher (OpenFreeMap *Liberty* / *Dark* styles, no API key required).
+- **Explicit user control (no surprise SMS costs)** — Opening the app or switching devices never sends an SMS automatically; commands are sent only when you press a button (Service toggle, Park toggle, Refresh location, Request callback, or Device configuration actions).
+- **Voice calls & navigation** — Dedicated buttons on the map screen to navigate to the car, center on the car or park zone, request a callback from the tracker via SMS, or place a direct phone call to the tracker SIM.
+- **Remote device configuration** — Load and update all tracker settings over SMS from the **Device configuration** screen. When the tracker's **Alert Phone Number** is empty, the app tries to pre-fill the phone's main SIM number and notes that it is not yet saved to the tracker device.
+- **Background alerts** — Incoming `$Tata/...` status SMS messages from any configured tracker update its cached state and post a per-device notification when the app is in the background; tapping the notification opens the app directly to that device.
+
+### Building & Installing the Android App
+
+Prerequisites:
+- **JDK 17 or 21** (set as default or via `JAVA_HOME`)
+- **Android SDK** (`android-36`, `build-tools 36.0.0`), exposed via `ANDROID_HOME` or `app/local.properties` (`sdk.dir=/path/to/Android/Sdk`)
+
+Building and testing:
+
+```shell
+cd app
+
+# run unit tests (includes shared Protobuf golden-vector tests)
+ANDROID_HOME="$HOME/Android/Sdk" ./gradlew testDebugUnitTest
+
+# build debug APK
+ANDROID_HOME="$HOME/Android/Sdk" ./gradlew assembleDebug
+# output: app/app/build/outputs/apk/debug/app-debug.apk
+```
+
+Installing on a phone:
+
+```shell
+# recommended: install via adb (bypasses Android 13+ restricted settings)
+adb install -r app/app/build/outputs/apk/debug/app-debug.apk
+```
+
+If sideloading the APK file directly (browser / file manager) on **Android 13+**:
+1. Install `app-debug.apk` (allowing unknown apps for that installer).
+2. Open **Settings → Apps → tATA → ⋮ → Allow restricted settings**.
+3. Open **tATA**, tap **+** on the top device selector, and tap **Grant** to allow SMS, location, and notification permissions.
+4. Add a tracker device (name, tracker SIM phone number, and SMS command password), then optionally open **Configure … (SMS)** to load/set the tracker's **Alert Phone Number** and other device settings.
+
+## Human-Readable SMS Configuration & Interaction
+
+You can also configure and control the Pico directly from any phone using plain-text `$tATA/...` SMS messages—no Android app required.
 
 ### Changing Configuration via SMS
 
@@ -79,6 +133,7 @@ $tATA/config/12345/phone:+36309998877/pass:54321/apn:internet/
 
 ```text
 $tATA/config/54321/dbg:off/polls:15/checksecs:300/bat:off/bootcall:off/keepsms:10
+$tATA/config/54321/phone:/   # clears the alert phone number
 $tATA/config/54321/phone:+36309998877/pass:54321/apn:online/dbg:on/polls:10/checksecs:900/bat:on/bootcall:on/keepsms:20/
 ```
 
@@ -96,11 +151,9 @@ keepsms:20
 service:on
 ```
 
-Configuration and device status persist across reboots and normal reflashes in the last 64 KiB of flash. Performing a full-chip erase resets everything back to defaults.
+### Operational SMS Commands
 
-## SMS Commands
-
-All operational commands use the format `<prefix>/<command>/<password>`:
+All human-readable operational commands use the format `$tATA/<command>/<password>`:
 
 | SMS | Action |
 | :--- | :--- |
@@ -110,7 +163,6 @@ All operational commands use the format `<prefix>/<command>/<password>`:
 | `$tATA/park off/<password>` | Clears the parked zone |
 | `$tATA/service on/<password>` | Enables periodic background battery/location checks (persisted) |
 | `$tATA/service off/<password>` | Disables periodic background checks (manual `$tATA/location` still works; persisted) |
-| `$Tata/<base64url>` | Versioned Protobuf command ([proto/tata.proto](proto/tata.proto)) used by the Android app (`refresh`, `call`, `set_park`, `set_service`, `get_config`, `set_config`) |
 
 ## Known Limitations
 
@@ -186,35 +238,3 @@ Reading the logs:
 minicom -b 115200 -o -D /dev/serial0 # for uart
 minicom -b 115200 -o -D /dev/ttyACM0 # for usb
 ```
-
-### Android App
-
-Prerequisites:
-- **JDK 17 or 21** (set as default or via `JAVA_HOME`)
-- **Android SDK** (`android-36`, `build-tools 36.0.0`), exposed via `ANDROID_HOME` or `app/local.properties` (`sdk.dir=/path/to/Android/Sdk`)
-
-Building and testing:
-
-```shell
-cd app
-
-# run unit tests (includes shared Protobuf golden-vector tests)
-ANDROID_HOME="$HOME/Android/Sdk" ./gradlew testDebugUnitTest
-
-# build debug APK
-ANDROID_HOME="$HOME/Android/Sdk" ./gradlew assembleDebug
-# output: app/app/build/outputs/apk/debug/app-debug.apk
-```
-
-Installing on a phone:
-
-```shell
-# recommended: install via adb (bypasses Android 13+ restricted settings)
-adb install -r app/app/build/outputs/apk/debug/app-debug.apk
-```
-
-If sideloading the APK file directly (browser / file manager) on **Android 13+**:
-1. Install `app-debug.apk` (allowing unknown apps for that installer).
-2. Open **Settings → Apps → tATA → ⋮ → Allow restricted settings**.
-3. Open **tATA**, tap **+** on the top device selector, and tap **Grant** to allow SMS, location, and notification permissions.
-4. Add a tracker device (name, tracker SIM phone number, and SMS command password), then optionally open **Configure … (SMS)** to set the tracker's **Alert Phone Number** and other device settings.
