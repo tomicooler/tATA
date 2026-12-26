@@ -28,6 +28,8 @@ use embassy_rp::peripherals::{DMA_CH0, FLASH, UART0};
 #[cfg(feature = "rp2040")]
 use embassy_rp::rtc::{DateTime, DateTimeFilter, DayOfWeek, Rtc};
 use embassy_rp::uart::{self, BufferedInterruptHandler, BufferedUart, BufferedUartRx};
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::channel::{Channel as SyncChannel, Sender};
 use embassy_sync::pubsub;
 use embassy_time::{Duration, Timer};
 use embedded_alloc::LlffHeap as Heap;
@@ -53,7 +55,8 @@ static HEAP: Heap = Heap::empty();
 
 const INGRESS_BUF_SIZE: usize = 1024;
 const URC_CAPACITY: usize = 16;
-const URC_SUBSCRIBERS: usize = 3;
+const URC_SUBSCRIBERS: usize = 1;
+const ACTIONABLE_URC_CAPACITY: usize = 8;
 #[cfg(feature = "rp2040")]
 const FLASH_SIZE: usize = 2 * 1024 * 1024;
 #[cfg(feature = "rp2040")]
@@ -142,8 +145,6 @@ async fn main(spawner: Spawner) {
 
     spawner.spawn(ingress_task(ingress, reader).unwrap());
 
-    let mut sub = URC_CHANNEL.subscribe().unwrap();
-
     let flash = Flash::<FLASH, FlashAsync, FLASH_SIZE>::new(p.FLASH, p.DMA_CH0, Irqs);
     let mut store = FlashStore::new(flash);
 
@@ -187,6 +188,15 @@ async fn main(spawner: Spawner) {
     let mut service = Service::new(cfg, status);
 
     service.init(&mut client, &mut pico).await;
+
+    // Subscribe only after `service.init` finishes, and continuously drain `URC_CHANNEL` in a
+    // dedicated task so a burst of unsolicited lines (e.g. repeated `RING`s during a long GPS
+    // refresh) can never fill `URC_CHANNEL` and deadlock `ingress_task`.
+    static URC_EVENTS: SyncChannel<CriticalSectionRawMutex, urc::Urc, ACTIONABLE_URC_CAPACITY> =
+        SyncChannel::new();
+    let sub = URC_CHANNEL.subscribe().unwrap();
+    spawner.spawn(urc_filter_task(sub, URC_EVENTS.sender()).unwrap());
+
     pico.clock.schedule_initial_alarm();
 
     loop {
@@ -202,7 +212,7 @@ async fn main(spawner: Spawner) {
 
         match select3(
             pico.clock.wait_for_alarm(),
-            sub.next_message(),
+            URC_EVENTS.receive(),
             call_timeout,
         )
         .await
@@ -235,7 +245,7 @@ async fn main(spawner: Spawner) {
                 pico.set_led_low();
             }
             // Unsolicited Message
-            Either3::Second(m) => {
+            Either3::Second(u) => {
                 pico.set_led_high();
                 let dt = pico.clock.now();
                 info!(
@@ -249,29 +259,24 @@ async fn main(spawner: Spawner) {
                     adc.read(&mut p26).await.unwrap(),
                     convert_to_celsius(adc.read(&mut ts).await.unwrap())
                 );
-                match &m {
-                    pubsub::WaitResult::Message(u) => match u {
-                        urc::Urc::ClipUrc(v) => {
-                            service
-                                .handle_incoming_call(&mut client, &mut pico, &v.number)
-                                .await;
-                        }
-                        urc::Urc::NewMessageIndicationUrc(v) => {
-                            service
-                                .handle_sms(&mut client, &mut pico, &mut store, v.index as u32)
-                                .await;
-                        }
-                        urc::Urc::NoCarrier
-                        | urc::Urc::Busy
-                        | urc::Urc::NoAnswer
-                        | urc::Urc::NoDialtone => {
-                            service.handle_call_ended();
-                        }
-                        _ => (),
-                    },
-                    pubsub::WaitResult::Lagged(b) => {
-                        info!("Urc Lagged messages: {}", b);
+                match u {
+                    urc::Urc::ClipUrc(v) => {
+                        service
+                            .handle_incoming_call(&mut client, &mut pico, &v.number)
+                            .await;
                     }
+                    urc::Urc::NewMessageIndicationUrc(v) => {
+                        service
+                            .handle_sms(&mut client, &mut pico, &mut store, v.index as u32)
+                            .await;
+                    }
+                    urc::Urc::NoCarrier
+                    | urc::Urc::Busy
+                    | urc::Urc::NoAnswer
+                    | urc::Urc::NoDialtone => {
+                        service.handle_call_ended();
+                    }
+                    _ => (),
                 }
                 pico.set_led_low();
             }
@@ -280,6 +285,33 @@ async fn main(spawner: Spawner) {
                 pico.set_led_high();
                 service.handle_call_timeout(&mut client, &mut pico).await;
                 pico.set_led_low();
+            }
+        }
+    }
+}
+
+#[embassy_executor::task]
+async fn urc_filter_task(
+    mut sub: atat::UrcSubscription<'static, urc::Urc, URC_CAPACITY, URC_SUBSCRIBERS>,
+    tx: Sender<'static, CriticalSectionRawMutex, urc::Urc, ACTIONABLE_URC_CAPACITY>,
+) -> ! {
+    loop {
+        match sub.next_message().await {
+            pubsub::WaitResult::Message(u) => match u {
+                urc::Urc::ClipUrc(_)
+                | urc::Urc::NewMessageIndicationUrc(_)
+                | urc::Urc::NoCarrier
+                | urc::Urc::Busy
+                | urc::Urc::NoAnswer
+                | urc::Urc::NoDialtone => {
+                    if tx.try_send(u).is_err() {
+                        warn!("Actionable URC queue full, dropping event");
+                    }
+                }
+                _ => (),
+            },
+            pubsub::WaitResult::Lagged(b) => {
+                info!("Urc Lagged messages: {}", b);
             }
         }
     }
