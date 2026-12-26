@@ -47,7 +47,7 @@ On first boot (blank flash), tATA saves these default settings:
 | :--- | :--- | :--- | :--- |
 | `phone` | Paired alert/caller phone number | *(empty)* | Empty (disables outgoing alerts/calls and call auto-answer), or `+` (optional) + digits, max 30 chars |
 | `pass` | Password for all SMS commands | `12345` | Non-empty, no `/`, max 30 chars |
-| `apn` | Cellular APN for GSM location fallback | `online` | Max 50 chars (empty disables GSM fallback) |
+| `apn` | Cellular APN for GSM location fallback | `internet.telekom` | Max 50 chars (empty disables GSM fallback) |
 | `dbg` | Send machine SMS on park/update/theft events | `on` | `on` / `off` |
 | `polls` | Max GPS/GSM polling attempts per refresh | `10` | `1..=60` |
 | `checksecs` | Periodic check interval (seconds) | `900` | `60..=3540` (1–59 minutes) |

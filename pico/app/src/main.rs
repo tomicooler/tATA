@@ -152,7 +152,7 @@ async fn main(spawner: Spawner) {
     let default_cfg = Configuration {
         phone_number: String::new(),
         sms_password: String::try_from("12345").unwrap(),
-        apn: String::try_from("online").unwrap(),
+        apn: String::try_from("internet.telekom").unwrap(),
         service_enabled: true,
         locator_poll_count: 10,
         check_period_seconds: 15 * 60,

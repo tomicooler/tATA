@@ -3,12 +3,14 @@ package com.tomicooler.tata.app
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
+import com.tomicooler.tata.app.data.DeviceConfigState
 import com.tomicooler.tata.app.data.DeviceSaveResult
 import com.tomicooler.tata.app.data.INITIAL_PHONE_RADIUS_METERS
 import com.tomicooler.tata.app.data.MAX_DEVICES
 import com.tomicooler.tata.app.data.PendingConfigChange
 import com.tomicooler.tata.app.data.PhoneLocationProvider
 import com.tomicooler.tata.app.data.TataPreferences
+import com.tomicooler.tata.app.ui.buildConfigUpdate
 import com.tomicooler.tata.app.ui.sanitizePhoneNumber
 import com.tomicooler.tata.proto.EventType
 import com.tomicooler.tata.proto.carLocation
@@ -252,5 +254,70 @@ class TataPreferencesTest {
 
         prefs.setMapDarkTheme(false)
         assertEquals(false, prefs.current().mapDarkTheme)
+    }
+
+    @Test
+    fun buildConfigUpdateSkipsBlankApnWhenConfigNotYetLoaded() {
+        val notLoadedBlankApn = buildConfigUpdate(
+            existing = null,
+            trimmedPhone = "+36301234567",
+            newPassword = "",
+            trimmedApn = "",
+            polls = 10,
+            checkPeriodSeconds = 900,
+            debugAlerts = true,
+            batteryAlerts = true,
+            callAfterBoot = true,
+            detectParking = true,
+            keepNSms = 20,
+        )
+        assertFalse(notLoadedBlankApn.hasApn())
+
+        val notLoadedExplicitApn = buildConfigUpdate(
+            existing = null,
+            trimmedPhone = "+36301234567",
+            newPassword = "",
+            trimmedApn = "internet.telekom",
+            polls = 10,
+            checkPeriodSeconds = 900,
+            debugAlerts = true,
+            batteryAlerts = true,
+            callAfterBoot = true,
+            detectParking = true,
+            keepNSms = 20,
+        )
+        assertTrue(notLoadedExplicitApn.hasApn())
+        assertEquals("internet.telekom", notLoadedExplicitApn.apn)
+
+        val loadedClearApn = buildConfigUpdate(
+            existing = DeviceConfigState(phoneNumber = "+36301234567", apn = "internet.telekom"),
+            trimmedPhone = "+36301234567",
+            newPassword = "",
+            trimmedApn = "",
+            polls = 10,
+            checkPeriodSeconds = 900,
+            debugAlerts = true,
+            batteryAlerts = true,
+            callAfterBoot = true,
+            detectParking = true,
+            keepNSms = 20,
+        )
+        assertTrue(loadedClearApn.hasApn())
+        assertEquals("", loadedClearApn.apn)
+
+        val loadedSameApn = buildConfigUpdate(
+            existing = DeviceConfigState(phoneNumber = "+36301234567", apn = "internet.telekom"),
+            trimmedPhone = "+36301234567",
+            newPassword = "",
+            trimmedApn = "internet.telekom",
+            polls = 10,
+            checkPeriodSeconds = 900,
+            debugAlerts = true,
+            batteryAlerts = true,
+            callAfterBoot = true,
+            detectParking = true,
+            keepNSms = 20,
+        )
+        assertFalse(loadedSameApn.hasApn())
     }
 }

@@ -247,7 +247,15 @@ fun DeviceConfigScreen(
             OutlinedTextField(
                 value = apn,
                 onValueChange = { apn = it },
-                label = { Text("Cellular APN (empty disables GSM fallback)") },
+                label = {
+                    Text(
+                        if (device.deviceConfig == null) {
+                            "Cellular APN (leave blank to keep)"
+                        } else {
+                            "Cellular APN (empty disables GSM fallback)"
+                        },
+                    )
+                },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -329,40 +337,19 @@ fun DeviceConfigScreen(
                         }
 
                         else -> {
-                            val existing = device.deviceConfig
-                            val newCheckSecs = minutesInt * 60
-                            val update = configUpdate {
-                                if (existing == null || trimmedPhone != existing.phoneNumber) {
-                                    this.phoneNumber = trimmedPhone
-                                }
-                                if (newPassword.isNotEmpty()) {
-                                    this.smsPassword = newPassword
-                                }
-                                if (existing == null || trimmedApn != existing.apn) {
-                                    this.apn = trimmedApn
-                                }
-                                if (existing == null || pollsInt != existing.locatorPollCount) {
-                                    this.locatorPollCount = pollsInt
-                                }
-                                if (existing == null || newCheckSecs != existing.checkPeriodSeconds) {
-                                    this.checkPeriodSeconds = newCheckSecs
-                                }
-                                if (existing == null || debugAlerts != existing.debugAlerts) {
-                                    this.debugAlerts = debugAlerts
-                                }
-                                if (existing == null || batteryAlerts != existing.batteryAlerts) {
-                                    this.batteryAlerts = batteryAlerts
-                                }
-                                if (existing == null || callAfterBoot != existing.callAfterBoot) {
-                                    this.callAfterBoot = callAfterBoot
-                                }
-                                if (existing == null || detectParking != existing.detectParking) {
-                                    this.detectParking = detectParking
-                                }
-                                if (existing == null || keepInt != existing.keepNSms) {
-                                    this.keepNSms = keepInt
-                                }
-                            }
+                            val update = buildConfigUpdate(
+                                existing = device.deviceConfig,
+                                trimmedPhone = trimmedPhone,
+                                newPassword = newPassword,
+                                trimmedApn = trimmedApn,
+                                polls = pollsInt,
+                                checkPeriodSeconds = minutesInt * 60,
+                                debugAlerts = debugAlerts,
+                                batteryAlerts = batteryAlerts,
+                                callAfterBoot = callAfterBoot,
+                                detectParking = detectParking,
+                                keepNSms = keepInt,
+                            )
                             if (update.serializedSize == 0) {
                                 validationError = "No configuration changes to send"
                                 return@Button
@@ -400,5 +387,54 @@ private fun ConfigToggleRow(
     ) {
         Text(text = label, style = MaterialTheme.typography.bodyMedium)
         Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+internal fun buildConfigUpdate(
+    existing: DeviceConfigState?,
+    trimmedPhone: String,
+    newPassword: String,
+    trimmedApn: String,
+    polls: Int,
+    checkPeriodSeconds: Int,
+    debugAlerts: Boolean,
+    batteryAlerts: Boolean,
+    callAfterBoot: Boolean,
+    detectParking: Boolean,
+    keepNSms: Int,
+): ConfigUpdate = configUpdate {
+    if (existing == null || trimmedPhone != existing.phoneNumber) {
+        this.phoneNumber = trimmedPhone
+    }
+    if (newPassword.isNotEmpty()) {
+        this.smsPassword = newPassword
+    }
+    if (existing == null) {
+        if (trimmedApn.isNotEmpty()) {
+            this.apn = trimmedApn
+        }
+    } else if (trimmedApn != existing.apn) {
+        this.apn = trimmedApn
+    }
+    if (existing == null || polls != existing.locatorPollCount) {
+        this.locatorPollCount = polls
+    }
+    if (existing == null || checkPeriodSeconds != existing.checkPeriodSeconds) {
+        this.checkPeriodSeconds = checkPeriodSeconds
+    }
+    if (existing == null || debugAlerts != existing.debugAlerts) {
+        this.debugAlerts = debugAlerts
+    }
+    if (existing == null || batteryAlerts != existing.batteryAlerts) {
+        this.batteryAlerts = batteryAlerts
+    }
+    if (existing == null || callAfterBoot != existing.callAfterBoot) {
+        this.callAfterBoot = callAfterBoot
+    }
+    if (existing == null || detectParking != existing.detectParking) {
+        this.detectParking = detectParking
+    }
+    if (existing == null || keepNSms != existing.keepNSms) {
+        this.keepNSms = keepNSms
     }
 }
