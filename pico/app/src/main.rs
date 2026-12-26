@@ -30,11 +30,13 @@ use embassy_rp::peripherals::RTC;
 use embassy_rp::peripherals::{DMA_CH0, FLASH, UART0, USB};
 #[cfg(feature = "rp2040")]
 use embassy_rp::rtc::{DateTime, DateTimeFilter, DayOfWeek, Rtc};
-use embassy_rp::uart::{self, BufferedInterruptHandler, BufferedUart, BufferedUartRx};
+use embassy_rp::uart::{
+    self, BufferedInterruptHandler, BufferedUart, BufferedUartRx, BufferedUartTx,
+};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::{Channel as SyncChannel, Sender};
 use embassy_sync::pubsub;
-use embassy_time::{Duration, Timer};
+use embassy_time::{Duration, Timer, with_timeout};
 use embedded_alloc::LlffHeap as Heap;
 use panic_probe as _;
 use pico_lib::service::{Configuration, DeviceStatus, Service};
@@ -120,18 +122,19 @@ async fn main(spawner: Spawner) {
     let (tx_pin, rx_pin, uart) = (p.PIN_0, p.PIN_1, p.UART0);
 
     static INGRESS_BUF: StaticCell<[u8; INGRESS_BUF_SIZE]> = StaticCell::new();
-    static TX_BUF: StaticCell<[u8; 512]> = StaticCell::new();
+    static TX_BUF: StaticCell<[u8; 1024]> = StaticCell::new();
     static RX_BUF: StaticCell<[u8; 512]> = StaticCell::new();
     let uart = BufferedUart::new(
         uart,
         tx_pin,
         rx_pin,
         Irqs,
-        TX_BUF.init([0; 512]),
+        TX_BUF.init([0; 1024]),
         RX_BUF.init([0; 512]),
         uart::Config::default(),
     );
     let (writer, reader) = uart.split();
+    let writer = ReliableUartTx(writer);
 
     static RES_SLOT: ResponseSlot<INGRESS_BUF_SIZE> = ResponseSlot::new();
     static URC_CHANNEL: UrcChannel<urc::Urc, URC_CAPACITY, URC_SUBSCRIBERS> = UrcChannel::new();
@@ -290,6 +293,35 @@ async fn main(spawner: Spawner) {
                 pico.set_led_high();
                 service.handle_call_timeout(&mut client, &mut pico).await;
                 pico.set_led_low();
+            }
+        }
+    }
+}
+
+/// Workaround for `embassy-rp` 0.10 `BufferedUart` TX wrap-around stall:
+/// when the contiguous tail slice before ring wrap is < 16 bytes (RP2040/RP2350 PL011 TX FIFO
+/// half-full interrupt threshold), TXRIS never re-triggers until `UART0_IRQ` is pended again.
+struct ReliableUartTx(BufferedUartTx);
+
+impl embedded_io_async::ErrorType for ReliableUartTx {
+    type Error = uart::Error;
+}
+
+impl embedded_io_async::Write for ReliableUartTx {
+    async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+        loop {
+            match with_timeout(Duration::from_millis(10), self.0.write(buf)).await {
+                Ok(res) => return res,
+                Err(_) => cortex_m::peripheral::NVIC::pend(embassy_rp::pac::Interrupt::UART0_IRQ),
+            }
+        }
+    }
+
+    async fn flush(&mut self) -> Result<(), Self::Error> {
+        loop {
+            match with_timeout(Duration::from_millis(10), self.0.flush()).await {
+                Ok(res) => return res,
+                Err(_) => cortex_m::peripheral::NVIC::pend(embassy_rp::pac::Interrupt::UART0_IRQ),
             }
         }
     }
