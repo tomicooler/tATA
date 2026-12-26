@@ -10,6 +10,7 @@ compile_error!("Enable either the `rp2040` or `rp2350` feature.");
 use atat::asynch::Client;
 use atat::heapless::String;
 use atat::{AtatIngress, DefaultDigester, Ingress, ResponseSlot, UrcChannel};
+use cortex_m_rt::{ExceptionFrame, exception};
 use defmt::*;
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either3, select3};
@@ -363,6 +364,26 @@ fn log_reset_reason(watchdog: &Watchdog) {
             r.had_dp_reset_req(),
             r.had_glitch_detect(),
         );
+    }
+}
+
+#[exception]
+unsafe fn HardFault(ef: &ExceptionFrame) -> ! {
+    let msp = cortex_m::register::msp::read();
+    error!(
+        "HARDFAULT: pc={:#010x} lr={:#010x} xpsr={:#010x} msp={:#010x} r0={:#010x} r1={:#010x} r2={:#010x} r3={:#010x} r12={:#010x}",
+        ef.pc(),
+        ef.lr(),
+        ef.xpsr(),
+        msp,
+        ef.r0(),
+        ef.r1(),
+        ef.r2(),
+        ef.r3(),
+        ef.r12(),
+    );
+    loop {
+        cortex_m::asm::nop();
     }
 }
 
