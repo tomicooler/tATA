@@ -83,7 +83,6 @@ import com.tomicooler.tata.app.data.PhoneLocationProvider
 import com.tomicooler.tata.app.data.TataUiState
 import kotlinx.coroutines.launch
 import org.maplibre.android.annotations.MarkerOptions
-import org.maplibre.android.annotations.PolygonOptions
 import org.maplibre.android.camera.CameraUpdateFactory
 import org.maplibre.android.geometry.LatLng
 import org.maplibre.android.geometry.LatLngBounds
@@ -91,13 +90,22 @@ import org.maplibre.android.maps.MapLibreMap
 import org.maplibre.android.maps.MapView
 import org.maplibre.android.maps.Style
 import org.maplibre.android.style.layers.CircleLayer
+import org.maplibre.android.style.layers.FillLayer
+import org.maplibre.android.style.layers.LineLayer
 import org.maplibre.android.style.layers.PropertyFactory.circleColor
 import org.maplibre.android.style.layers.PropertyFactory.circleOpacity
 import org.maplibre.android.style.layers.PropertyFactory.circleRadius
 import org.maplibre.android.style.layers.PropertyFactory.circleStrokeColor
 import org.maplibre.android.style.layers.PropertyFactory.circleStrokeWidth
+import org.maplibre.android.style.layers.PropertyFactory.fillColor
+import org.maplibre.android.style.layers.PropertyFactory.fillOpacity
+import org.maplibre.android.style.layers.PropertyFactory.lineColor
+import org.maplibre.android.style.layers.PropertyFactory.lineOpacity
+import org.maplibre.android.style.layers.PropertyFactory.lineWidth
 import org.maplibre.android.style.sources.GeoJsonSource
+import org.maplibre.geojson.FeatureCollection
 import org.maplibre.geojson.Point
+import org.maplibre.geojson.Polygon
 import kotlin.math.asin
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -110,6 +118,12 @@ private const val FALLBACK_PHONE_ZOOM = 11.5
 private const val PHONE_LOCATION_SOURCE_ID = "phone-location-source"
 private const val PHONE_LOCATION_HALO_LAYER_ID = "phone-location-halo-layer"
 private const val PHONE_LOCATION_DOT_LAYER_ID = "phone-location-dot-layer"
+private const val CAR_ACCURACY_SOURCE_ID = "car-accuracy-source"
+private const val CAR_ACCURACY_FILL_LAYER_ID = "car-accuracy-fill-layer"
+private const val CAR_ACCURACY_LINE_LAYER_ID = "car-accuracy-line-layer"
+private const val PARK_ACCURACY_SOURCE_ID = "park-accuracy-source"
+private const val PARK_ACCURACY_FILL_LAYER_ID = "park-accuracy-fill-layer"
+private const val PARK_ACCURACY_LINE_LAYER_ID = "park-accuracy-line-layer"
 
 @Composable
 fun MapScreen(
@@ -744,15 +758,22 @@ private fun MapLibreContainer(
         }
     }
 
-    // Load or switch the MapLibre style (light/dark) and re-attach the phone location layers.
+    // Load or switch the MapLibre style (light/dark) and re-attach accuracy & phone location layers.
     LaunchedEffect(map, styleUrl) {
         val libreMap = map ?: return@LaunchedEffect
         if (appliedStyleUrl == styleUrl) return@LaunchedEffect
         appliedStyleUrl = styleUrl
         libreMap.setStyle(styleUrl) { loadedStyle ->
+            ensureAccuracyCircleLayers(loadedStyle)
             ensurePhoneLocationLayers(loadedStyle)
             mapStyle = loadedStyle
         }
+    }
+
+    // Keep the car (blue) and park (green) accuracy circles synced with device state & map style.
+    LaunchedEffect(mapStyle, selectedDeviceId, carLocation, parkLocation) {
+        val style = mapStyle ?: return@LaunchedEffect
+        updateAccuracyCircles(style, carLocation, parkLocation)
     }
 
     // Keep the Google Maps-style blue dot updated whenever the style or phone location changes.
@@ -818,13 +839,6 @@ private fun MapLibreContainer(
 
             parkLocation?.let { park ->
                 val center = LatLng(park.latitude, park.longitude)
-                val ring = circlePolygon(center, park.accuracyMeters.toDouble())
-                libreMap.addPolygon(
-                    PolygonOptions()
-                        .addAll(ring)
-                        .fillColor(android.graphics.Color.argb(55, 0, 137, 123))
-                        .strokeColor(android.graphics.Color.rgb(0, 137, 123)),
-                )
                 libreMap.addMarker(
                     MarkerOptions()
                         .position(center)
@@ -846,6 +860,96 @@ private fun MapLibreContainer(
         },
         modifier = Modifier.fillMaxSize(),
     )
+}
+
+private fun ensureAccuracyCircleLayers(style: Style) {
+    val carBlue = android.graphics.Color.rgb(33, 150, 243)
+    val parkGreen = android.graphics.Color.rgb(67, 160, 71)
+
+    if (style.getSource(PARK_ACCURACY_SOURCE_ID) == null) {
+        style.addSource(GeoJsonSource(PARK_ACCURACY_SOURCE_ID))
+    }
+    if (style.getLayer(PARK_ACCURACY_FILL_LAYER_ID) == null) {
+        style.addLayer(
+            FillLayer(PARK_ACCURACY_FILL_LAYER_ID, PARK_ACCURACY_SOURCE_ID).withProperties(
+                fillColor(parkGreen),
+                fillOpacity(0.20f),
+            ),
+        )
+    }
+    if (style.getLayer(PARK_ACCURACY_LINE_LAYER_ID) == null) {
+        style.addLayer(
+            LineLayer(PARK_ACCURACY_LINE_LAYER_ID, PARK_ACCURACY_SOURCE_ID).withProperties(
+                lineColor(parkGreen),
+                lineWidth(2.0f),
+                lineOpacity(0.90f),
+            ),
+        )
+    }
+
+    if (style.getSource(CAR_ACCURACY_SOURCE_ID) == null) {
+        style.addSource(GeoJsonSource(CAR_ACCURACY_SOURCE_ID))
+    }
+    if (style.getLayer(CAR_ACCURACY_FILL_LAYER_ID) == null) {
+        style.addLayer(
+            FillLayer(CAR_ACCURACY_FILL_LAYER_ID, CAR_ACCURACY_SOURCE_ID).withProperties(
+                fillColor(carBlue),
+                fillOpacity(0.18f),
+            ),
+        )
+    }
+    if (style.getLayer(CAR_ACCURACY_LINE_LAYER_ID) == null) {
+        style.addLayer(
+            LineLayer(CAR_ACCURACY_LINE_LAYER_ID, CAR_ACCURACY_SOURCE_ID).withProperties(
+                lineColor(carBlue),
+                lineWidth(2.0f),
+                lineOpacity(0.85f),
+            ),
+        )
+    }
+}
+
+private fun updateAccuracyCircles(
+    style: Style,
+    carLocation: CarState?,
+    parkLocation: ParkState?,
+) {
+    ensureAccuracyCircleLayers(style)
+    val parkSource = style.getSourceAs<GeoJsonSource>(PARK_ACCURACY_SOURCE_ID)
+    if (parkLocation != null && parkLocation.accuracyMeters > 0f) {
+        parkSource?.setGeoJson(
+            circleGeoJsonPolygon(
+                center = LatLng(parkLocation.latitude, parkLocation.longitude),
+                radiusMeters = parkLocation.accuracyMeters.toDouble(),
+            ),
+        )
+    } else {
+        parkSource?.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
+    }
+
+    val carSource = style.getSourceAs<GeoJsonSource>(CAR_ACCURACY_SOURCE_ID)
+    if (carLocation != null && carLocation.accuracyMeters > 0f) {
+        carSource?.setGeoJson(
+            circleGeoJsonPolygon(
+                center = LatLng(carLocation.latitude, carLocation.longitude),
+                radiusMeters = carLocation.accuracyMeters.toDouble(),
+            ),
+        )
+    } else {
+        carSource?.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
+    }
+}
+
+private fun circleGeoJsonPolygon(
+    center: LatLng,
+    radiusMeters: Double,
+    points: Int = 64,
+): Polygon {
+    val ring = circlePolygon(center, radiusMeters, points).map {
+        Point.fromLngLat(it.longitude, it.latitude)
+    }
+    val closedRing = if (ring.isNotEmpty()) ring + ring.first() else ring
+    return Polygon.fromLngLats(listOf(closedRing))
 }
 
 private fun ensurePhoneLocationLayers(style: Style) {
