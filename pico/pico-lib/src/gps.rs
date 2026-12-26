@@ -342,58 +342,6 @@ pub async fn get_gps_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
     result
 }
 
-pub async fn get_gps_unix_timestamp_millis<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
-    client: &mut T,
-    pico: &mut U,
-    max_retries: u8,
-) -> i64 {
-    send_command_logged(
-        client,
-        &AtGnssPowerControlWrite {
-            mode: PowerMode::TurnOn,
-        },
-        "AtGnssPowerControlWrite ON",
-    )
-    .await
-    .ok();
-
-    let mut result = -1;
-    for i in 0..max_retries {
-        pico.sleep(1000).await;
-        info!("GPS attempt {}", i);
-        if let Ok(resp) = send_command_logged(
-            client,
-            &AtGnssNavigationInformationExecute,
-            "AtGnssNavigationInformationExecute",
-        )
-        .await
-        {
-            let Some(utc_date_time) = resp.utc_date_time else {
-                continue;
-            };
-
-            let now = get_unix_timestamp_millis(utc_date_time);
-            if now > 1_767_247_200_000 {
-                // 2026-01-01 06:00 UTC
-                result = now;
-                break;
-            }
-        }
-    }
-
-    send_command_logged(
-        client,
-        &AtGnssPowerControlWrite {
-            mode: PowerMode::TurnOff,
-        },
-        "AtGnssPowerControlWrite OFF",
-    )
-    .await
-    .ok();
-
-    result
-}
-
 fn get_unix_timestamp_millis(utc_date_time: Bytes<18>) -> i64 {
     let datetime = bytes_to_string(&utc_date_time);
     let s = datetime.as_str();

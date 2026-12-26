@@ -296,17 +296,11 @@ impl Service {
         sms::init(client, pico).await;
         sms::prune_old_sms(client, pico, self.cfg.keep_n_sms).await;
         info!("Service: init rtc time");
-        let now = gps::get_gps_unix_timestamp_millis(client, pico, 30).await;
-        if is_valid_unix_millis(now) {
-            pico.set_rtc_time(now);
-            network::set_modem_clock_utc(client, now).await;
-            info!("Service: init rtc time succeeded (GPS)");
-        } else if let Some(net_now) = network::get_network_unix_timestamp_millis(client, pico).await
-        {
+        if let Some(net_now) = network::get_network_unix_timestamp_millis(client, pico).await {
             pico.set_rtc_time(net_now);
             info!("Service: init rtc time succeeded (cellular clock)");
         } else {
-            info!("Service: init rtc time failed");
+            info!("Service: init rtc time deferred (no cellular clock yet)");
         }
 
         // 10x short flash after init
@@ -653,7 +647,7 @@ impl Service {
         info!("Location received {}", new_location);
 
         let old_now = pico.rtc_now_millis();
-        if new_location.unix_timestamp_millis > 0
+        if is_valid_unix_millis(new_location.unix_timestamp_millis)
             && (new_location.unix_timestamp_millis - old_now).abs() > 60_000
         {
             let delta = new_location.unix_timestamp_millis - old_now;
@@ -661,6 +655,7 @@ impl Service {
             if let Some(deadline) = self.active_call_deadline_ms.as_mut() {
                 *deadline += delta;
             }
+            network::set_modem_clock_utc(client, new_location.unix_timestamp_millis).await;
         }
 
         let mut accuracy = f64::max(new_location.accuracy, 0.0);
@@ -1242,10 +1237,17 @@ mod tests {
         client.results.push_back(Ok(b""));
         client.results.push_back(Ok(fix1));
         client.results.push_back(Ok(b""));
+        client.results.push_back(Ok(b"")); // AT+CCLK write
         service.refresh(&mut client, &mut pico, &mut store).await;
         assert!(service.status.park_location.is_none());
         assert!(service.status.location.is_some());
         assert_eq!(store.saved_statuses.len(), 1);
+        assert!(
+            client
+                .sent_commands
+                .iter()
+                .any(|c| c == "AT+CCLK=\"26/01/01,12:00:00+00\"\r")
+        );
 
         // 2. Stationary fix 30 minutes later -> detects parking and sends debug SMS
         let fix2 = b"+CGNSINF: 1,1,20260101123000.000,47.000000,19.000000,100.0,0.0,0.0,1,,1.0,2.0,1.0,,8,6,2,,40,5.0,5.0\r\n";
@@ -1253,6 +1255,7 @@ mod tests {
         client.results.push_back(Ok(b""));
         client.results.push_back(Ok(fix2));
         client.results.push_back(Ok(b""));
+        client.results.push_back(Ok(b"")); // AT+CCLK write
         push_sms_ok(&mut client);
         service.refresh(&mut client, &mut pico, &mut store).await;
         assert!(service.status.park_location.is_some());
@@ -1270,6 +1273,7 @@ mod tests {
         client.results.push_back(Ok(b""));
         client.results.push_back(Ok(fix3));
         client.results.push_back(Ok(b""));
+        client.results.push_back(Ok(b"")); // AT+CCLK write
         push_sms_ok(&mut client);
         client.results.push_back(Ok(b"")); // ATD
         service.refresh(&mut client, &mut pico, &mut store).await;
@@ -1367,6 +1371,7 @@ mod tests {
         client.results.push_back(Ok(b""));
         client.results.push_back(Ok(fix));
         client.results.push_back(Ok(b""));
+        client.results.push_back(Ok(b"")); // AT+CCLK write
         service.refresh(&mut client, &mut pico, &mut store).await;
         assert!(service.status.location.is_some());
         assert!(service.last_cells.is_empty());

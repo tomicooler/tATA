@@ -33,7 +33,7 @@ flowchart LR
    - Loads `Configuration` and `DeviceStatus` from the last 64 KiB of flash (`0x101F0000..0x10200000` on Pico 1, `0x103F0000..0x10400000` on Pico 2; saves defaults on first boot or schema mismatch).
    - Starts the hardware watchdog (6 s timeout, fed every 2 s).
    - Probes the SIM868 with `AT` (calling the `GP14` `PWRKEY` power-on sequence only if unresponsive), locks baud rate to `115200`, ensures full RF (`AT+CFUN=1`), waits for SIM readiness (`AT+CPIN?`), and waits for voice/SMS registration (`AT+CREG?`).
-   - Initializes call audio/CLIP, UCS2 SMS mode, syncs the board clock (RTC on RP2040, AON timer on RP2350) from GNSS time, and optionally calls the paired phone (`bootcall`).
+   - Initializes call audio/CLIP, UCS2 SMS mode, syncs the board clock (RTC on RP2040, AON timer on RP2350) from the SIM868 cellular/NITZ clock (`AT+CCLK?`, also updated by subsequent GPS fixes and incoming SMS timestamps), and optionally calls the paired phone (`bootcall`).
 2. **Main event loop**
    - **Periodic RTC alarm** (interval from `checksecs`): when `service` is enabled, checks battery level and runs a location refresh (GPS first, recording serving/neighbor GSM cells via `AT+CENG` if GPS has no fix), updating parking/theft state and persisting status to flash.
    - **Incoming SMS (`+CMTI`)**: parses `$Tata/<base64url>` (Protobuf commands from the Android app) or `$tATA/...` (human-readable commands), authenticates with the password, executes actions, persists changes, and replies by SMS.
