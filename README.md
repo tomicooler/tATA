@@ -38,6 +38,7 @@ flowchart LR
 | **[User Guide](docs/user-guide.md)** | SIM prep, default configuration, ignition-on `bootcall` tips, setup & daily use with the **tATA Android app** and **Human-Readable SMS API**, resolving `Cells: ...` replies with `scripts/cell_locate.py`, known limitations |
 | **[Pico Firmware Architecture](docs/architecture-pico.md)** | `#![no_std]` Embassy task graph, hardware pinout & memory map, `ReliableUartTx`, dual RTT + USB CDC `defmt` logger, `FlashStore`, `BoardClock`, cellular/NITZ clock sync, parking/theft logic, host testing |
 | **[Android App Architecture](docs/architecture-android.md)** | Kotlin/Compose/MapLibre structure, multi-device DataStore schema, `$Tata/...` Protobuf SMS pipeline, `BeaconDbClient`, map accuracy/location layers, permissions & unit tests |
+| **[3D-Printable Case Blueprint](case/blueprint.md)** | Enclosure dimensions, internal bay & cable-routing layout, 90° GSM antenna & SMA bulkhead placement, PETG/ASA print settings, BOM, and assembly instructions |
 
 ## Project Structure
 
@@ -46,6 +47,7 @@ flowchart LR
   - `pico/app/` (`tATA-pico`) — RP2040/RP2350 binary (`embassy-rp`, `embassy-executor`, `embassy-usb`, `atat`, `sequential-storage`, `defmt`).
   - `pico/pico-lib/` — `#![no_std]` library containing SIM868 AT drivers (`AT+CENG`, `AT+CLTS`/`AT+CCLK`, GNSS, SMS, calls), URC definitions, UCS2 SMS encoding, Protobuf protocol (`protocol.rs`), persistence (`store.rs`), and `Service` business logic.
 - `app/` — Kotlin / Jetpack Compose / MapLibre Android companion app (*tATA*, sideloaded APK, requires JDK 17–21).
+- `case/` — 3D-printable enclosure ([case/blueprint.md](case/blueprint.md), parametric [case/tata_case.scad](case/tata_case.scad), STL generator [case/generate_case.py](case/generate_case.py), and ready-to-print `.stl` files for bottom shell, lid, and optional battery spacer).
 - `scripts/` — Helper utilities, including [scripts/cell_locate.py](scripts/cell_locate.py) for resolving human-readable `Cells: ...` SMS replies via beaconDB / OpenCelliD.
 - `docs/` — Architecture, installation, and user guides, plus `download-pdfs.sh` (`make init-docs`) to fetch gitignored SIM800/SIM868 PDF manuals locally. See also [pico/README.md](pico/README.md) for direct manual links and AT notes.
 
