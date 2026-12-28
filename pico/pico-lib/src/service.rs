@@ -314,6 +314,10 @@ impl Service {
         if self.cfg.call_after_boot {
             self.call_paired_phone(client, pico).await;
         }
+
+        // Enable SIM868 automatic slow-clock sleep only after all init commands (AT+CLIP=1,
+        // SMS setup, pruning, AT+CCLK?, bootcall) have completed.
+        network::enable_auto_sleep(client).await;
     }
 
     pub async fn handle_incoming_call<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
