@@ -124,7 +124,7 @@ Instead of `defmt-rtt`, the binary provides its own `#[defmt::global_logger]` th
 1. **Low-Power Clocks, VBUS-Gated USB & Watchdog:** Initializes `embassy-rp` at 48 MHz (`PLL_USB`, with `PLL_SYS` off and `ROSC` kept enabled), puts unused peripherals into reset, spawns `usb_power_task` on `PIN_24` (waiting 2 s for USB enumeration only when booted with VBUS present), logs reset reason, and starts the 6 s watchdog.
 2. **Modem network init (`network::init`):**
    - Probes `AT` (calling `GP14` `PWRKEY` power-on only if unresponsive — keeping an already-running SIM868 alive across warm Pico reboots).
-   - Disables echo (`ATE0`), locks `115200` baud (`AT+IPR=115200`, with automatic `38400` → `115200` migration in `main.rs` before `ingress_task` spawns), and ensures full RF (`AT+CFUN=1`).
+   - Disables echo (`ATE0`), locks `115200` baud (`AT+IPR=115200`), and ensures full RF (`AT+CFUN=1`).
    - Checks `AT+CLTS?`; if `0`, enables `AT+CLTS=1` and persists it to SIM868 NVRAM once via `AT&W` so future cold boots sync the modem RTC from GSM NITZ broadcasts on registration.
    - Waits for `AT+CPIN?` (`READY`) and voice/SMS registration (`AT+CREG?` = `1` home or `5` roaming).
 3. **Call & SMS init:** Configures `AT+CLIP=1`, audio channel/mic gain/bias (`call::init`), text-mode SMS (`AT+CMGF=1`, `AT+CSMP=17,167,0,0` for GSM 7-bit DCS, `AT+CSCS="IRA"` default TE charset, `AT+CPMS="MT","MT","MT"` for combined SIM + phone storage, `AT+CNMI=...`), and prunes old SMS messages above `keep_n_sms` (clamped below total storage capacity so storage never wedges full).
