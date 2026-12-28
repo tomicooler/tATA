@@ -182,8 +182,29 @@ pub struct AtListSmsMessagesWrite {
     pub mode: Option<ReadSMSMode>,
 }
 
+const DEFAULT_SMS_EPOCH_MILLIS: i64 = 946_684_800_000;
+
+fn parse_cmgl_timestamp_millis(after_idx: &str) -> i64 {
+    // Quoted fields after `<index>,`: `"REC UNREAD"`, `"<oa>"`, `["<alpha>"]`, `"<scts>"`.
+    // Scan quoted tokens and pick the first one that parses as a GSM SMSC timestamp.
+    let mut rest = after_idx;
+    while let Some(open) = rest.find('"') {
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('"') else {
+            break;
+        };
+        let token = &after_open[..close];
+        if let Some(ts) = crate::utils::parse_gsm_timestamp_millis(token) {
+            return ts;
+        }
+        rest = &after_open[close + 1..];
+    }
+    DEFAULT_SMS_EPOCH_MILLIS
+}
+
 fn parse_cmgl_unread_indices(response: &[u8]) -> Result<UnreadSmsListResponse, AtatError> {
-    let mut indices = atat::heapless::Vec::new();
+    let mut entries: atat::heapless::Vec<(i64, u32), MAX_UNREAD_SMS_LIST> =
+        atat::heapless::Vec::new();
     for raw_line in response.split(|&b| b == b'\n') {
         let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
         let Some(rest) = line.strip_prefix(b"+CMGL:") else {
@@ -200,8 +221,16 @@ fn parse_cmgl_unread_indices(response: &[u8]) -> Result<UnreadSmsListResponse, A
             continue;
         }
         if let Ok(idx) = idx_str.trim().parse::<u32>() {
-            let _ = indices.push(idx);
+            let ts = parse_cmgl_timestamp_millis(after_idx);
+            let _ = entries.push((ts, idx));
         }
+    }
+    // Sort chronologically (oldest first, newest last) so newer commands (e.g. SetConfig)
+    // always run after older ones regardless of SIM/ME storage slot reuse.
+    entries.sort_unstable();
+    let mut indices = atat::heapless::Vec::new();
+    for (_, idx) in entries {
+        let _ = indices.push(idx);
     }
     Ok(UnreadSmsListResponse { indices })
 }
@@ -472,12 +501,60 @@ pub async fn send_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
     .ok();
 }
 
+const READ_SMS_RETRIES: u8 = 3;
+
+fn parse_sms_response(v: SMSMessageResponse) -> Result<Sms, &'static str> {
+    info!(
+        "SMS RESP state={} date={} sender={} message={}",
+        v.stat, v.date_time, v.sn, v.message
+    );
+    // Time zone is given in quarters of an hour (e.g. Hungary: +04 winter, +08 summer).
+    // Fall back to 2000-01-01T00:00:00Z if the SMSC timestamp is absent/unparseable.
+    let utc_millis = crate::utils::parse_gsm_timestamp_millis(v.date_time.as_str())
+        .unwrap_or(DEFAULT_SMS_EPOCH_MILLIS);
+
+    Ok(Sms {
+        stat: v.stat.as_str().parse()?,
+        phone_number: v.sn.text,
+        unix_timestamp_millis: utc_millis,
+        message: v.message.text,
+    })
+}
+
+/// Reads an SMS for processing without losing it to a transient UART framing/overrun error:
+/// 1. Reads with `AT+CMGR=<index>,1` (`NotChangeStatusOfSMSRecord`) with up to 3 attempts so
+///    a glitched response never flips the slot to `REC READ` before we decode it.
+/// 2. Once decoded, if its status was `REC UNREAD`, marks it as read via `AT+CMGR=<index>`.
 pub async fn read_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
     client: &mut T,
-    pico: &mut U,
+    _pico: &mut U,
     index: u32,
 ) -> Result<Sms, &'static str> {
-    read_sms_with_mode(client, pico, index, None).await
+    let sms = match send_command_logged_retry(
+        client,
+        &AtReadSMSMessagesWrite {
+            index,
+            mode: Some(ReadSMSMode::NotChangeStatusOfSMSRecord),
+        },
+        "AtReadSMSMessagesWrite",
+        READ_SMS_RETRIES,
+    )
+    .await
+    {
+        Ok(v) => parse_sms_response(v)?,
+        Err(_) => return Err("could not read SMS"),
+    };
+
+    if sms.stat == SmsStat::ReceivedUnread {
+        let _ = send_command_logged(
+            client,
+            &AtReadSMSMessagesWrite { index, mode: None },
+            "AtReadSMSMessagesWrite mark-read",
+        )
+        .await;
+    }
+
+    Ok(sms)
 }
 
 pub async fn read_sms_with_mode<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
@@ -493,24 +570,7 @@ pub async fn read_sms_with_mode<T: atat::asynch::AtatClient, U: crate::at::PicoH
     )
     .await
     {
-        Ok(v) => {
-            info!(
-                "SMS RESP state={} date={} sender={} message={}",
-                v.stat, v.date_time, v.sn, v.message
-            );
-            // Time zone is given in quarters of an hour (e.g. Hungary: +04 winter, +08 summer).
-            // Fall back to 2000-01-01T00:00:00Z if the SMSC timestamp is absent/unparseable.
-            const DEFAULT_SMS_EPOCH_MILLIS: i64 = 946_684_800_000;
-            let utc_millis = crate::utils::parse_gsm_timestamp_millis(v.date_time.as_str())
-                .unwrap_or(DEFAULT_SMS_EPOCH_MILLIS);
-
-            Ok(Sms {
-                stat: v.stat.as_str().parse()?,
-                phone_number: v.sn.text,
-                unix_timestamp_millis: utc_millis,
-                message: v.message.text,
-            })
-        }
+        Ok(v) => parse_sms_response(v),
         Err(_) => Err("could not read SMS"),
     }
 }
@@ -583,7 +643,8 @@ pub async fn list_unread_sms_indices<T: atat::asynch::AtatClient, U: crate::at::
     }
 
     // Fallback: scan occupied slots one-by-one in UCS2 mode without marking them read.
-    let mut indices = atat::heapless::Vec::new();
+    let mut entries: atat::heapless::Vec<(i64, u32), MAX_UNREAD_SMS_LIST> =
+        atat::heapless::Vec::new();
     let Ok(storage) = send_command_logged(
         client,
         &AtPreferredSmsStorageRead,
@@ -591,7 +652,7 @@ pub async fn list_unread_sms_indices<T: atat::asynch::AtatClient, U: crate::at::
     )
     .await
     else {
-        return indices;
+        return atat::heapless::Vec::new();
     };
 
     let scan_limit = storage.total1.min(MAX_SMS_SCAN_SLOTS);
@@ -609,10 +670,17 @@ pub async fn list_unread_sms_indices<T: atat::asynch::AtatClient, U: crate::at::
         .await
         {
             seen += 1;
-            if sms.stat == SmsStat::ReceivedUnread && indices.push(index).is_err() {
+            if sms.stat == SmsStat::ReceivedUnread
+                && entries.push((sms.unix_timestamp_millis, index)).is_err()
+            {
                 break;
             }
         }
+    }
+    entries.sort_unstable();
+    let mut indices = atat::heapless::Vec::new();
+    for (_, idx) in entries {
+        let _ = indices.push(idx);
     }
     indices
 }
@@ -934,13 +1002,17 @@ mod tests {
     async fn test_read_sms() {
         let mut client = crate::at::tests::ClientMock::default();
 
-        // winter time UTC+1 (CET)
+        // winter time UTC+1 (CET), already read -> no mark-read call
         client.results.push_back(Ok("+CMGR: \"REC READ\",\"002B00330036003300300031003200330034003500360037\",\"\",\"26/01/10,17:25:32+04\"\r\n00240074004100540041002F006C006F0063006100740069006F006E002F00310032003300340035".as_bytes()));
 
-        // summer time UTC+2 (CEST)
-        client.results.push_back(Ok("+CMGR: \"REC UNREAD\",\"002B00330036003300300031003200330034003500360037\",\"\",\"23/08/06,15:42:16+08\"\r\n00240074004100540041002F006C006F0063006100740069006F006E002F00310032003300340035".as_bytes()));
+        // summer time UTC+2 (CEST), unread -> reads with mode 1 then marks read with mode 0
+        let unread_raw = "+CMGR: \"REC UNREAD\",\"002B00330036003300300031003200330034003500360037\",\"\",\"23/08/06,15:42:16+08\"\r\n00240074004100540041002F006C006F0063006100740069006F006E002F00310032003300340035".as_bytes();
+        client.results.push_back(Ok(unread_raw));
+        client.results.push_back(Ok(unread_raw)); // mark-read AT+CMGR=12
 
-        // error
+        // error across all 3 retry attempts
+        client.results.push_back(Err(atat::InternalError::Timeout));
+        client.results.push_back(Err(atat::InternalError::Timeout));
         client.results.push_back(Err(atat::InternalError::Timeout));
 
         // wrong date
@@ -960,9 +1032,7 @@ mod tests {
             },
             sms
         );
-
-        assert_eq!(1, client.sent_commands.len());
-        assert_eq!("AT+CMGR=5\r", client.sent_commands.get(0).unwrap());
+        assert_eq!("AT+CMGR=5,1\r", client.sent_commands[0]);
 
         let sms = read_sms(&mut client, &mut pico, 12).await.unwrap();
         assert_eq!(
@@ -974,13 +1044,13 @@ mod tests {
             },
             sms
         );
+        assert_eq!("AT+CMGR=12,1\r", client.sent_commands[1]);
+        assert_eq!("AT+CMGR=12\r", client.sent_commands[2]);
 
-        assert_eq!(2, client.sent_commands.len());
-        assert_eq!("AT+CMGR=12\r", client.sent_commands.get(1).unwrap());
-
-        assert_eq!(true, read_sms(&mut client, &mut pico, 20).await.is_err());
-        assert_eq!(3, client.sent_commands.len());
-        assert_eq!("AT+CMGR=20\r", client.sent_commands.get(2).unwrap());
+        assert!(read_sms(&mut client, &mut pico, 20).await.is_err());
+        assert_eq!("AT+CMGR=20,1\r", client.sent_commands[3]);
+        assert_eq!("AT+CMGR=20,1\r", client.sent_commands[4]);
+        assert_eq!("AT+CMGR=20,1\r", client.sent_commands[5]);
 
         let sms = read_sms(&mut client, &mut pico, 3).await.unwrap();
         assert_eq!(
@@ -992,9 +1062,7 @@ mod tests {
             },
             sms
         );
-
-        assert_eq!(4, client.sent_commands.len());
-        assert_eq!("AT+CMGR=3\r", client.sent_commands.get(3).unwrap());
+        assert_eq!("AT+CMGR=3,1\r", client.sent_commands[6]);
 
         let sms = read_sms(&mut client, &mut pico, 9).await.unwrap();
         assert_eq!(
@@ -1006,9 +1074,31 @@ mod tests {
             },
             sms
         );
+        assert_eq!("AT+CMGR=9,1\r", client.sent_commands[7]);
+    }
 
-        assert_eq!(5, client.sent_commands.len());
-        assert_eq!("AT+CMGR=9\r", client.sent_commands.get(4).unwrap());
+    #[tokio::test]
+    async fn test_read_sms_retries_on_transient_timeout_then_marks_read() {
+        let mut client = crate::at::tests::ClientMock::default();
+        let unread_raw = "+CMGR: \"REC UNREAD\",\"002B00330036003300300031003200330034003500360037\",\"\",\"26/12/28,15:59:38+04\"\r\n00240074004100540041002F006C006F0063006100740069006F006E002F00310032003300340035".as_bytes();
+        // Attempt 1 times out (e.g. UART framing/overrun glitch); attempt 2 succeeds.
+        client.results.push_back(Err(atat::InternalError::Timeout));
+        client.results.push_back(Ok(unread_raw));
+        // Even if the mark-read reply glitches, read_sms still returns the decoded SMS.
+        client.results.push_back(Err(atat::InternalError::Timeout));
+
+        let mut pico = crate::at::tests::PicoMock::default();
+        let sms = read_sms(&mut client, &mut pico, 21).await.unwrap();
+        assert_eq!(sms.stat, SmsStat::ReceivedUnread);
+        assert_eq!(sms.message.as_str(), "$tATA/location/12345");
+        assert_eq!(
+            client
+                .sent_commands
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<alloc::vec::Vec<_>>(),
+            alloc::vec!["AT+CMGR=21,1\r", "AT+CMGR=21,1\r", "AT+CMGR=21\r"]
+        );
     }
 
     #[test]
@@ -1155,9 +1245,10 @@ mod tests {
         };
         assert_eq!(cmd.parse(Ok(b"")).unwrap().indices.as_slice(), &[]);
 
-        // Includes non-UTF-8 byte in an SMS body and a spoofed +CMGL line without "REC UNREAD".
-        let raw = b"+CMGL: 20,\"REC UNREAD\",\"+36301234567\",\"\",\"26/12/28,15:58:40+04\"\r\n$Tata/abc\xff\r\n+CMGL: 99,\"REC READ\",\"+36301234567\"\r\n+CMGL: 21,\"REC UNREAD\",\"+36301234567\",\"\",\"26/12/28,15:59:41+04\"\r\n$Tata/def\r\n";
-        assert_eq!(cmd.parse(Ok(raw)).unwrap().indices.as_slice(), &[20, 21]);
+        // Includes non-UTF-8 byte, a REC READ line, and out-of-order timestamps (slot 7 is
+        // older than slot 1, so chronological sorting must return [7, 1, 21]).
+        let raw = b"+CMGL: 1,\"REC UNREAD\",\"+36301234567\",\"\",\"26/12/28,15:58:40+04\"\r\n$Tata/abc\xff\r\n+CMGL: 99,\"REC READ\",\"+36301234567\"\r\n+CMGL: 7,\"REC UNREAD\",\"+36301234567\",\"\",\"26/12/26,10:32:26+04\"\r\n$Tata/old\r\n+CMGL: 21,\"REC UNREAD\",\"+36301234567\",\"\",\"26/12/28,15:59:41+04\"\r\n$Tata/def\r\n";
+        assert_eq!(cmd.parse(Ok(raw)).unwrap().indices.as_slice(), &[7, 1, 21]);
     }
 
     #[tokio::test]
