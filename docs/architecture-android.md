@@ -92,9 +92,10 @@ flowchart LR
 - **Initial camera:** Zooms to a ~5 km bounding box around the phone's current location on startup (`PhoneLocationProvider.boundingBoxForRadius`), falling back to the selected device if phone location is unavailable.
 - **Controls:**
   - Top bar: `DeviceSelectorBar` dropdown + `+` button (opens `SettingsScreen`).
-  - Top-left: **Service** toggle and **Park** toggle (`canTogglePark` disables Park unless a real GPS fix `!car.isCellEstimate` is known or a park zone is already active so you can turn it off).
-  - Top-right: **Light/Dark map theme**, **Refresh location**, and **My Location** (GPS recenter).
+  - Top-left: high-contrast **Service (`S`)** toggle (solid `primary` fill when on) and **Park (`P`)** toggle (solid `secondary` fill when on; `canTogglePark` disables Park unless a real GPS fix `!car.isCellEstimate` is known or a park zone is already active so you can turn it off).
+  - Top-right: **Light/Dark map theme**, **My Location** (GPS recenter), extra vertical spacing, and **Refresh location** (SMS).
   - Bottom-left: `StatusCard` (`Battery XX% · ±YYm [(cell)]`, relative update time, pending status) + high-contrast action buttons (**Navigate**, **Center Car**, **Center Park**, **Request Callback SMS**, **Direct Call**).
+  - **SMS confirmation dialogs:** Every SMS-sending button on `MapScreen` (`Service`, `Park`, `Refresh`, `Call Me`) and `DeviceConfigScreen` (`Load current config`, `Send config`) asks for confirmation in an `AlertDialog` naming the target device before dispatching an SMS.
 
 ## Remote Device Configuration (`DeviceConfigScreen.kt`)
 

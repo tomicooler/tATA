@@ -16,6 +16,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Contacts
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -29,6 +30,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -135,6 +137,66 @@ fun DeviceConfigScreen(
             mutableStateOf(base.detectParking)
         }
         var validationError by remember(deviceId) { mutableStateOf<String?>(null) }
+        var confirmLoadConfig by remember(deviceId) { mutableStateOf(false) }
+        var pendingSendConfig by remember(deviceId) {
+            mutableStateOf<Pair<ConfigUpdate, PendingConfigChange>?>(null)
+        }
+
+        if (confirmLoadConfig) {
+            AlertDialog(
+                onDismissRequest = { confirmLoadConfig = false },
+                title = { Text("Load config from device?") },
+                text = {
+                    Text(
+                        "Send an SMS to \"${device.name}\" to request its current configuration? (1 SMS)",
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            confirmLoadConfig = false
+                            onDismissError(deviceId)
+                            onFetchConfig(deviceId)
+                        },
+                    ) {
+                        Text(stringResource(R.string.confirm_send_sms))
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { confirmLoadConfig = false }) {
+                        Text(stringResource(R.string.cancel))
+                    }
+                },
+            )
+        }
+
+        pendingSendConfig?.let { (update, pendingChange) ->
+            AlertDialog(
+                onDismissRequest = { pendingSendConfig = null },
+                title = { Text("Send config to device?") },
+                text = {
+                    Text(
+                        "Send an SMS to \"${device.name}\" to update its configuration? (1 SMS)",
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            pendingSendConfig = null
+                            onSaveConfig(deviceId, update, pendingChange)
+                            newPassword = ""
+                        },
+                    ) {
+                        Text(stringResource(R.string.confirm_send_sms))
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingSendConfig = null }) {
+                        Text(stringResource(R.string.cancel))
+                    }
+                },
+            )
+        }
 
         val phoneNumberPermissionLauncher = rememberLauncherForActivityResult(
             ActivityResultContracts.RequestPermission(),
@@ -188,10 +250,7 @@ fun DeviceConfigScreen(
             }
 
             OutlinedButton(
-                onClick = {
-                    onDismissError(deviceId)
-                    onFetchConfig(deviceId)
-                },
+                onClick = { confirmLoadConfig = true },
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Icon(imageVector = Icons.Default.CloudDownload, contentDescription = null)
@@ -326,15 +385,10 @@ fun DeviceConfigScreen(
                                 detectParking = detectParking,
                                 keepNSms = keepInt,
                             )
-                            onSaveConfig(
-                                deviceId,
-                                update,
-                                PendingConfigChange(
-                                    newPassword = newPassword.ifEmpty { null },
-                                    newPhoneNumber = trimmedPhone,
-                                ),
+                            pendingSendConfig = update to PendingConfigChange(
+                                newPassword = newPassword.ifEmpty { null },
+                                newPhoneNumber = trimmedPhone,
                             )
-                            newPassword = ""
                         }
                     }
                 },

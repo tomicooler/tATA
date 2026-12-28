@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -38,13 +39,13 @@ import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.LocalParking
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Navigation
-import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilledIconButton
-import androidx.compose.material3.FilledTonalIconToggleButton
+import androidx.compose.material3.FilledIconToggleButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -52,6 +53,7 @@ import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -66,8 +68,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -154,6 +160,41 @@ fun MapScreen(
     var pendingCenterDeviceId by remember { mutableStateOf<String?>(null) }
     var pendingCenterSeq by remember { mutableIntStateOf(0) }
     var pendingDirectCallNumber by remember { mutableStateOf<String?>(null) }
+    var pendingSmsConfirmation by remember { mutableStateOf<PendingMapSmsAction?>(null) }
+
+    pendingSmsConfirmation?.let { pending ->
+        val deviceLabel = selectedDevice?.name?.ifBlank { null }
+            ?: stringResource(R.string.car_marker_title)
+        AlertDialog(
+            onDismissRequest = { pendingSmsConfirmation = null },
+            title = { Text(pending.title) },
+            text = { Text(pending.message(deviceLabel)) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingSmsConfirmation = null
+                        when (pending) {
+                            PendingMapSmsAction.EnableService,
+                            PendingMapSmsAction.DisableService,
+                            -> onToggleService()
+                            PendingMapSmsAction.EnablePark,
+                            PendingMapSmsAction.DisablePark,
+                            -> onTogglePark()
+                            PendingMapSmsAction.Refresh -> onRefresh()
+                            PendingMapSmsAction.CallMe -> onCallMe()
+                        }
+                    },
+                ) {
+                    Text(stringResource(R.string.confirm_send_sms))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingSmsConfirmation = null }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            },
+        )
+    }
 
     fun animateToPhoneLocation(coords: PhoneCoordinates) {
         mapRef?.animateCamera(
@@ -305,40 +346,72 @@ fun MapScreen(
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     shadowElevation = 4.dp,
-                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
+                    ),
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
                 ) {
-                    Row(modifier = Modifier.padding(4.dp)) {
+                    Row(
+                        modifier = Modifier.padding(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
                         val serviceEnabled = selectedDevice?.serviceEnabled == true
-                        FilledTonalIconToggleButton(
+                        val serviceDescription = stringResource(R.string.map_service)
+                        FilledIconToggleButton(
                             checked = serviceEnabled,
                             enabled = hasDevice,
-                            onCheckedChange = { onToggleService() },
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.PowerSettingsNew,
-                                contentDescription = stringResource(R.string.map_service),
-                                tint = if (serviceEnabled) {
-                                    MaterialTheme.colorScheme.primary
+                            onCheckedChange = {
+                                pendingSmsConfirmation = if (serviceEnabled) {
+                                    PendingMapSmsAction.DisableService
                                 } else {
-                                    MaterialTheme.colorScheme.outline
-                                },
+                                    PendingMapSmsAction.EnableService
+                                }
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            colors = IconButtonDefaults.filledIconToggleButtonColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                contentColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                                checkedContainerColor = MaterialTheme.colorScheme.primary,
+                                checkedContentColor = MaterialTheme.colorScheme.onPrimary,
+                                disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                                disabledContentColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.30f),
+                            ),
+                            modifier = Modifier.semantics {
+                                contentDescription = serviceDescription
+                            },
+                        ) {
+                            Text(
+                                text = "S",
+                                fontSize = 18.sp,
+                                fontWeight = if (serviceEnabled) FontWeight.ExtraBold else FontWeight.Medium,
                             )
                         }
                         val hasPark = selectedDevice?.parkLocation != null
                         val parkToggleEnabled = canTogglePark(selectedDevice)
-                        FilledTonalIconToggleButton(
+                        FilledIconToggleButton(
                             checked = hasPark,
                             enabled = parkToggleEnabled,
-                            onCheckedChange = { onTogglePark() },
+                            onCheckedChange = {
+                                pendingSmsConfirmation = if (hasPark) {
+                                    PendingMapSmsAction.DisablePark
+                                } else {
+                                    PendingMapSmsAction.EnablePark
+                                }
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            colors = IconButtonDefaults.filledIconToggleButtonColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                contentColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                                checkedContainerColor = MaterialTheme.colorScheme.secondary,
+                                checkedContentColor = MaterialTheme.colorScheme.onSecondary,
+                                disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                                disabledContentColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.30f),
+                            ),
                         ) {
                             Icon(
                                 imageVector = Icons.Default.LocalParking,
                                 contentDescription = stringResource(R.string.map_parking),
-                                tint = when {
-                                    !parkToggleEnabled -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
-                                    hasPark -> MaterialTheme.colorScheme.secondary
-                                    else -> MaterialTheme.colorScheme.outline
-                                },
                             )
                         }
                     }
@@ -351,12 +424,6 @@ fun MapScreen(
                             if (isMapDark) R.string.map_switch_light else R.string.map_switch_dark,
                         ),
                         onClick = { onSetMapDarkTheme(!isMapDark) },
-                    )
-                    FloatingMapIconButton(
-                        icon = Icons.Default.Refresh,
-                        contentDescription = stringResource(R.string.map_refresh),
-                        enabled = hasDevice,
-                        onClick = onRefresh,
                     )
                     FloatingMapIconButton(
                         icon = Icons.Default.MyLocation,
@@ -391,6 +458,13 @@ fun MapScreen(
                                 }
                             }
                         },
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    FloatingMapIconButton(
+                        icon = Icons.Default.Refresh,
+                        contentDescription = stringResource(R.string.map_refresh),
+                        enabled = hasDevice,
+                        onClick = { pendingSmsConfirmation = PendingMapSmsAction.Refresh },
                     )
                 }
             }
@@ -456,7 +530,7 @@ fun MapScreen(
                     icon = Icons.AutoMirrored.Filled.PhoneCallback,
                     contentDescription = stringResource(R.string.map_call_me),
                     enabled = hasDevice,
-                    onClick = onCallMe,
+                    onClick = { pendingSmsConfirmation = PendingMapSmsAction.CallMe },
                 )
                 FloatingMapIconButton(
                     icon = Icons.Default.Call,
@@ -479,6 +553,25 @@ fun MapScreen(
                 )
             }
         }
+    }
+}
+
+private enum class PendingMapSmsAction(val title: String) {
+    EnableService("Enable service?"),
+    DisableService("Disable service?"),
+    EnablePark("Enable park zone?"),
+    DisablePark("Clear park zone?"),
+    Refresh("Refresh location?"),
+    CallMe("Request callback?"),
+    ;
+
+    fun message(deviceName: String): String = when (this) {
+        EnableService -> "Send an SMS to \"$deviceName\" to enable background tracking service? (1 SMS)"
+        DisableService -> "Send an SMS to \"$deviceName\" to disable background tracking service? (1 SMS)"
+        EnablePark -> "Send an SMS to \"$deviceName\" to set the current location as the parked zone? (1 SMS)"
+        DisablePark -> "Send an SMS to \"$deviceName\" to clear the parked zone? (1 SMS)"
+        Refresh -> "Send an SMS to \"$deviceName\" to request a location refresh? (1 SMS)"
+        CallMe -> "Send an SMS to \"$deviceName\" to ask it to call you back? (1 SMS)"
     }
 }
 

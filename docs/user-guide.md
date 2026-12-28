@@ -56,18 +56,18 @@ The Android companion app (`app/`) communicates over compact `$Tata/<base64url>`
 
 ### Using the Map Screen
 
-- **No surprise SMS costs:** Opening the app or switching trackers in the top dropdown never sends an SMS automatically—SMS commands are sent only when you press a button.
+- **No surprise SMS costs:** Opening the app or switching trackers in the top dropdown never sends an SMS automatically—every SMS-sending button (on both the Map and Device Configuration screens) asks for confirmation in a dialog before sending.
 - **Map overlays:**
   - **Blue dot:** your phone's current location (initial view zooms to a ~5 km radius around your phone).
   - **Blue circle + car marker:** the tracker's latest position and accuracy radius. When the Pico had no GPS fix, the app resolves the `AT+CENG` cell towers via [beaconDB](https://beacondb.net/) over the phone's internet and labels the marker and status chip **`(cell)`**.
   - **Green circle + park marker:** the active parking zone radius (minimum 150 m).
 - **Top-left toggles:**
-  - **Service (power icon):** turns periodic background checks on/off on the Pico.
-  - **Park (`P` icon):** manually sets or clears the parking zone. To avoid setting a park zone without a real GPS fix, Park is only enabled when a GPS location is known (not cell-only) or a park zone is already active (so you can turn it off).
+  - **Service (`S`):** turns periodic background checks on/off on the Pico (solid accent fill when on, muted when off).
+  - **Park (`P`):** manually sets or clears the parking zone (solid accent fill when active, muted when off). To avoid setting a park zone without a real GPS fix, Park is only enabled when a GPS location is known (not cell-only) or a park zone is already active (so you can turn it off).
 - **Top-right buttons:**
   - **Light / Dark theme:** switches MapLibre between OpenFreeMap *Liberty* and *Dark* styles.
-  - **Refresh:** sends a refresh SMS to the selected tracker.
   - **My Location (GPS crosshair):** centers the map on your phone.
+  - **Refresh** *(separated below My Location)*: sends a refresh SMS to the selected tracker after confirmation.
 - **Bottom-left action bar:**
   - **Navigate** (opens external maps navigation to the car), **Center on Car**, **Center on Park**, **Request Callback** (sends SMS asking the Pico to call you back for microphone monitoring), and **Direct Call** (calls the tracker SIM directly; the Pico auto-answers after 2 s if your number matches its Alert Phone Number).
 - **Background alerts:** Incoming `$Tata/...` status SMS messages from any configured tracker update its cached state and post a per-device notification when the app is in the background; tapping the notification switches directly to that device.

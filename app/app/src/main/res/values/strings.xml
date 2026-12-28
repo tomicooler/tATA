@@ -31,4 +31,6 @@
     <string name="delete_device_title">Delete device?</string>
     <string name="device_name_label">Device name (required)</string>
     <string name="pick_from_contacts">Select from contacts</string>
+    <string name="confirm_send_sms">Send SMS</string>
+    <string name="cancel">Cancel</string>
 </resources>
