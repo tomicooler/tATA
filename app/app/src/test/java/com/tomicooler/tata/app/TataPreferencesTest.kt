@@ -198,7 +198,7 @@ class TataPreferencesTest {
                 serviceEnabled = true
                 locatorPollCount = 12
                 checkPeriodSeconds = 600
-                callAfterBoot = false
+                callOnPower = false
                 debugAlerts = true
                 batteryAlerts = true
                 detectParking = false
@@ -275,7 +275,7 @@ class TataPreferencesTest {
             checkPeriodSeconds = 900,
             debugAlerts = true,
             batteryAlerts = true,
-            callAfterBoot = true,
+            callOnPower = true,
             detectParking = true,
             keepNSms = 20,
         )
@@ -288,7 +288,7 @@ class TataPreferencesTest {
         assertEquals(900, withoutPassword.checkPeriodSeconds)
         assertTrue(withoutPassword.hasDebugAlerts())
         assertTrue(withoutPassword.hasBatteryAlerts())
-        assertTrue(withoutPassword.hasCallAfterBoot())
+        assertTrue(withoutPassword.hasCallOnPower())
         assertTrue(withoutPassword.hasDetectParking())
         assertTrue(withoutPassword.hasKeepNSms())
         assertEquals(20, withoutPassword.keepNSms)
@@ -300,7 +300,7 @@ class TataPreferencesTest {
             checkPeriodSeconds = 300,
             debugAlerts = false,
             batteryAlerts = false,
-            callAfterBoot = false,
+            callOnPower = false,
             detectParking = false,
             keepNSms = 5,
         )

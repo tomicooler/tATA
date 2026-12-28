@@ -63,7 +63,7 @@ message DeviceConfig {
   bool service_enabled = 3;
   uint32 locator_poll_count = 4;
   uint32 check_period_seconds = 5;
-  bool call_after_boot = 6;
+  bool call_on_power = 6;
   bool debug_alerts = 7;
   bool battery_alerts = 8;
   bool detect_parking = 9;
@@ -78,7 +78,7 @@ message ConfigUpdate {
   optional string sms_password = 2;
   optional uint32 locator_poll_count = 4;
   optional uint32 check_period_seconds = 5;
-  optional bool call_after_boot = 6;
+  optional bool call_on_power = 6;
   optional bool debug_alerts = 7;
   optional bool battery_alerts = 8;
   optional bool detect_parking = 9;

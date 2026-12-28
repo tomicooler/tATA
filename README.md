@@ -10,7 +10,7 @@ A car anti-theft and GPS/GSM tracking system written in `#![no_std]` Rust for a 
 
 - **Location tracking (zero SIM mobile data)** — On-demand and periodic GNSS (GPS/GLONASS) fixes, falling back to raw GSM serving/neighbor cell tower info (`AT+CENG`) when GPS has no fix. The Android app resolves cell towers automatically via [beaconDB](https://beacondb.net/), and human SMS users can resolve them with [scripts/cell_locate.py](scripts/cell_locate.py).
 - **Parking & theft detection** — Detects when the car stays stationary for 25 minutes (or set manually), refines parking accuracy as better fixes arrive, and alerts by SMS + phone call if the car leaves the zone.
-- **Ignition-on detection (`bootcall`)** — Optionally calls your alert phone number on boot when wired to charge only while the car's ignition is on.
+- **Ignition-on detection (`powercall`)** — Optionally calls your alert phone number on boot and whenever USB charging starts (e.g. wired to a switched car ignition outlet).
 - **Microphone monitoring** — Auto-answers calls from the configured alert number (rejecting unknown/withheld callers) and calls you back on demand.
 - **Low battery alerts** — Rate-limited SMS alerts when battery charge drops below 25% (gated on a validly synced clock to prevent reboot-loop spam).
 - **Remote configuration & persistence** — Runtime settings and status stored in internal flash across reboots and normal reflashes; configurable via both the Android app (`$Tata/...`) and plain-text SMS (`$tATA/...`).
@@ -35,7 +35,7 @@ flowchart LR
 | Guide | What it covers |
 | :--- | :--- |
 | **[Install & Build Guide](docs/install-guide.md)** | Hardware requirements, building & flashing Pico 1 (RP2040) / Pico 2 (RP2350), reading RTT & USB CDC logs (`/dev/ttyACM0`), building & installing the Android APK, running tests |
-| **[User Guide](docs/user-guide.md)** | SIM prep, default configuration, ignition-on `bootcall` tips, setup & daily use with the **tATA Android app** and **Human-Readable SMS API**, resolving `Cells: ...` replies with `scripts/cell_locate.py`, known limitations |
+| **[User Guide](docs/user-guide.md)** | SIM prep, default configuration, ignition-on `powercall` tips, setup & daily use with the **tATA Android app** and **Human-Readable SMS API**, resolving `Cells: ...` replies with `scripts/cell_locate.py`, known limitations |
 | **[Pico Firmware Architecture](docs/architecture-pico.md)** | `#![no_std]` Embassy task graph, hardware pinout & memory map, `ReliableUartTx`, dual RTT + USB CDC `defmt` logger, low-power optimizations, `FlashStore`, `BoardClock`, cellular/NITZ clock sync, parking/theft logic, host testing |
 | **[Pico Hardware Test Plan](docs/pico-test-plan.md)** | Checklist-style manual test execution plan for validating boot, SMS/call wake from sleep, USB hot-plug, GPS/cell fallback, parking/theft alerts, and battery soak on real hardware |
 | **[Android App Architecture](docs/architecture-android.md)** | Kotlin/Compose/MapLibre structure, multi-device DataStore schema, `$Tata/...` Protobuf SMS pipeline, `BeaconDbClient`, map accuracy/location layers, permissions & unit tests |
@@ -55,5 +55,5 @@ flowchart LR
 ## Known Limitations
 
 - **No `AT+CLBS` / GPRS location:** SIMCom's free `lbs-simcom.com:3002` backend is unreliable (`+CLBS: 1` / `+CLBS: 7`) and SIM868's SSL stack cannot reliably negotiate modern TLS 1.2/1.3 + SNI directly. tATA instead sends raw `AT+CENG` cell IDs (requiring zero SIM data) for off-device resolution; see [User Guide — Known Limitations](docs/user-guide.md#5-known-limitations) for details.
-- **On-device parking/theft detection** relies on GPS fixes (plus `bootcall` for ignition-on alerts).
+- **On-device parking/theft detection** relies on GPS fixes (plus `powercall` for ignition-on alerts).
 - **Android 13+ sideloading:** Direct APK installs require *Allow restricted settings* before granting SMS permissions (or install via `adb install`).

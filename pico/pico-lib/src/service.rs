@@ -42,8 +42,8 @@ pub struct Configuration {
     // The period interval to run the service logic
     pub check_period_seconds: u32,
 
-    // Call the phone_number after boot
-    pub call_after_boot: bool,
+    // Call the phone_number on boot and when USB charging starts
+    pub call_on_power: bool,
     // Debug park location updates, car theft etc (with the tATA app)
     pub debug_alerts: bool,
     // Send low battery alert
@@ -68,6 +68,7 @@ pub struct Service {
     pub cfg: Configuration,
     pub status: DeviceStatus,
     pub active_call_deadline_ms: Option<i64>,
+    pub last_charge_call_uptime_ms: Option<u64>,
     pub last_cells: atat::heapless::Vec<CellInfo, MAX_CELL_TOWERS>,
 }
 
@@ -77,6 +78,7 @@ impl Service {
             cfg,
             status,
             active_call_deadline_ms: None,
+            last_charge_call_uptime_ms: None,
             last_cells: atat::heapless::Vec::new(),
         }
     }
@@ -129,13 +131,13 @@ fn is_valid_phone(value: &str) -> bool {
 impl Configuration {
     pub fn format_public_summary(&self) -> alloc::string::String {
         format!(
-            "phone:{}\ndbg:{}\npolls:{}\nchecksecs:{}\nbat:{}\nbootcall:{}\nkeepsms:{}\nservice:{}",
+            "phone:{}\ndbg:{}\npolls:{}\nchecksecs:{}\nbat:{}\npowercall:{}\nkeepsms:{}\nservice:{}",
             self.phone_number.as_str(),
             on_off(self.debug_alerts),
             self.locator_poll_count,
             self.check_period_seconds,
             on_off(self.battery_alerts),
-            on_off(self.call_after_boot),
+            on_off(self.call_on_power),
             self.keep_n_sms,
             on_off(self.service_enabled),
         )
@@ -147,7 +149,7 @@ impl Configuration {
             service_enabled: self.service_enabled,
             locator_poll_count: self.locator_poll_count as u32,
             check_period_seconds: self.check_period_seconds,
-            call_after_boot: self.call_after_boot,
+            call_on_power: self.call_on_power,
             debug_alerts: self.debug_alerts,
             battery_alerts: self.battery_alerts,
             detect_parking: self.detect_parking,
@@ -201,7 +203,7 @@ impl Configuration {
             "pass" => self.set_password(value)?,
             "dbg" => self.debug_alerts = parse_on_off(value)?,
             "bat" => self.battery_alerts = parse_on_off(value)?,
-            "bootcall" => self.call_after_boot = parse_on_off(value)?,
+            "powercall" => self.call_on_power = parse_on_off(value)?,
             "polls" => {
                 let polls: u32 = value.parse().map_err(|_| "invalid polls")?;
                 self.set_polls(polls)?;
@@ -232,8 +234,8 @@ impl Configuration {
         if let Some(secs) = update.check_period_seconds {
             self.set_check_period_seconds(secs)?;
         }
-        if let Some(call_after_boot) = update.call_after_boot {
-            self.call_after_boot = call_after_boot;
+        if let Some(call_on_power) = update.call_on_power {
+            self.call_on_power = call_on_power;
         }
         if let Some(debug_alerts) = update.debug_alerts {
             self.debug_alerts = debug_alerts;
@@ -253,6 +255,7 @@ impl Configuration {
 
 const FIVE_MINUTES_IN_MILLIS: u64 = 5 * 60 * 1_000;
 const TWENTY_FIVE_MINUTES_IN_MILLIS: u64 = 5 * FIVE_MINUTES_IN_MILLIS;
+const CHARGE_CALL_COOLDOWN_MS: u64 = 60_000;
 const MINIMUM_PARK_LOCATION_ACCURACY_IN_METERS: f64 = 150.0;
 const MAX_PROTO_CELL_TOWERS: usize = 3;
 // Keeps GSM 7-bit (AT+CSCS="IRA") status SMS within the 160-character single-SMS limit.
@@ -272,7 +275,7 @@ impl Service {
         info!("  locator_poll_count: {}", &self.cfg.locator_poll_count);
         info!("  check_period_seconds: {}", &self.cfg.check_period_seconds);
         info!("");
-        info!("  call_after_boot: {}", &self.cfg.call_after_boot);
+        info!("  call_on_power: {}", &self.cfg.call_on_power);
         info!("  debug_alerts: {}", &self.cfg.debug_alerts);
         info!("  battery_alerts: {}", &self.cfg.battery_alerts);
         info!("  detect_parking: {}", &self.cfg.detect_parking);
@@ -311,13 +314,44 @@ impl Service {
             pico.sleep(100).await;
         }
 
-        if self.cfg.call_after_boot {
+        if self.cfg.call_on_power {
             self.call_paired_phone(client, pico).await;
         }
 
         // Enable SIM868 automatic slow-clock sleep only after all init commands (AT+CLIP=1,
-        // SMS setup, pruning, AT+CCLK?, bootcall) have completed.
+        // SMS setup, pruning, AT+CCLK?, powercall) have completed.
         network::enable_auto_sleep(client).await;
+    }
+
+    /// Called when USB/charging power (VBUS) transitions from LOW to HIGH while running on
+    /// battery. Triggers the paired phone call when `call_on_power` is enabled, subject to
+    /// a short cooldown (`CHARGE_CALL_COOLDOWN_MS`) so brief ignition-crank dropouts do not
+    /// trigger duplicate calls.
+    pub async fn handle_charging_started<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
+        &mut self,
+        client: &mut T,
+        pico: &mut U,
+        now_uptime_ms: u64,
+    ) {
+        if !self.cfg.call_on_power || self.cfg.phone_number.is_empty() {
+            return;
+        }
+        if self.active_call_deadline_ms.is_some() {
+            info!("Service: skipping charge-start call because a call is already active");
+            return;
+        }
+        if let Some(last) = self.last_charge_call_uptime_ms
+            && now_uptime_ms.saturating_sub(last) < CHARGE_CALL_COOLDOWN_MS
+        {
+            info!("Service: skipping charge-start call due to cooldown");
+            return;
+        }
+
+        info!("Service: charging started, calling paired phone");
+        self.call_paired_phone(client, pico).await;
+        if self.active_call_deadline_ms.is_some() {
+            self.last_charge_call_uptime_ms = Some(now_uptime_ms);
+        }
     }
 
     pub async fn handle_incoming_call<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
@@ -922,7 +956,7 @@ mod tests {
                 service_enabled: true,
                 locator_poll_count: 1,
                 check_period_seconds: 15 * 60,
-                call_after_boot: false,
+                call_on_power: false,
                 debug_alerts: true,
                 battery_alerts: true,
                 detect_parking: true,
@@ -1151,7 +1185,7 @@ mod tests {
         let mut store = StoreMock::default();
 
         // Trailing slash omitted intentionally.
-        let body = "$tATA/config/12345/phone:+36307654321/pass:98765/dbg:off/polls:180/checksecs:10800/bat:off/bootcall:off/keepsms:5";
+        let body = "$tATA/config/12345/phone:+36307654321/pass:98765/dbg:off/polls:180/checksecs:10800/bat:off/powercall:off/keepsms:5";
         let resp = cmgr_response("REC UNREAD", "+36301234567", body);
         let mut client = ClientMock::default();
         client.results.push_back(Ok(resp.as_bytes()));
@@ -1168,11 +1202,11 @@ mod tests {
         assert_eq!(service.cfg.locator_poll_count, 180);
         assert_eq!(service.cfg.check_period_seconds, 10800);
         assert!(!service.cfg.battery_alerts);
-        assert!(!service.cfg.call_after_boot);
+        assert!(!service.cfg.call_on_power);
         assert_eq!(service.cfg.keep_n_sms, 5);
         assert_eq!(store.saved_configs.len(), 1);
 
-        let expected_reply = "phone:+36307654321\ndbg:off\npolls:180\nchecksecs:10800\nbat:off\nbootcall:off\nkeepsms:5\nservice:on";
+        let expected_reply = "phone:+36307654321\ndbg:off\npolls:180\nchecksecs:10800\nbat:off\npowercall:off\nkeepsms:5\nservice:on";
         assert!(!expected_reply.contains("98765"));
         assert_eq!(client.sent_commands[3], format!("{expected_reply}\x1a"));
 
@@ -1465,7 +1499,7 @@ mod tests {
                 sms_password: Some("98765".to_string()),
                 locator_poll_count: Some(15),
                 check_period_seconds: Some(300),
-                call_after_boot: Some(false),
+                call_on_power: Some(false),
                 debug_alerts: Some(false),
                 battery_alerts: Some(false),
                 detect_parking: Some(false),
@@ -1485,7 +1519,7 @@ mod tests {
         assert_eq!(service.cfg.sms_password.as_str(), "98765");
         assert_eq!(service.cfg.locator_poll_count, 15);
         assert_eq!(service.cfg.check_period_seconds, 300);
-        assert!(!service.cfg.call_after_boot);
+        assert!(!service.cfg.call_on_power);
         assert!(!service.cfg.debug_alerts);
         assert!(!service.cfg.battery_alerts);
         assert!(!service.cfg.detect_parking);
@@ -1668,5 +1702,58 @@ mod tests {
             .handle_sms(&mut client, &mut pico, &mut store, 3)
             .await;
         assert!(service.cfg.phone_number.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_handle_charging_started_calls_with_cooldown_and_guards() {
+        let mut service = test_service();
+        service.cfg.call_on_power = true;
+        let mut pico = PicoMock {
+            uptime_millis: 1_767_271_200_000,
+            ..Default::default()
+        };
+
+        // First VBUS rise dials paired phone and records cooldown timestamp.
+        let mut client = ClientMock::default();
+        client.results.push_back(Ok(b"")); // ATD
+        service
+            .handle_charging_started(&mut client, &mut pico, 10_000)
+            .await;
+        assert_eq!(client.sent_commands.len(), 1);
+        assert_eq!(client.sent_commands[0], "ATD+36301234567,i;\r");
+        assert!(service.active_call_deadline_ms().is_some());
+
+        // While a call is active, another VBUS rise must not redial.
+        let mut client = ClientMock::default();
+        service
+            .handle_charging_started(&mut client, &mut pico, 100_000)
+            .await;
+        assert!(client.sent_commands.is_empty());
+
+        // Even after call ends, VBUS rise within 60 s cooldown must not redial.
+        service.handle_call_ended();
+        let mut client = ClientMock::default();
+        service
+            .handle_charging_started(&mut client, &mut pico, 10_000 + CHARGE_CALL_COOLDOWN_MS - 1)
+            .await;
+        assert!(client.sent_commands.is_empty());
+
+        // After cooldown expires, VBUS rise dials again.
+        let mut client = ClientMock::default();
+        client.results.push_back(Ok(b"")); // ATD
+        service
+            .handle_charging_started(&mut client, &mut pico, 10_000 + CHARGE_CALL_COOLDOWN_MS)
+            .await;
+        assert_eq!(client.sent_commands.len(), 1);
+        assert_eq!(client.sent_commands[0], "ATD+36301234567,i;\r");
+
+        // Disabled call_on_power suppresses charge-start call.
+        service.handle_call_ended();
+        service.cfg.call_on_power = false;
+        let mut client = ClientMock::default();
+        service
+            .handle_charging_started(&mut client, &mut pico, 200_000)
+            .await;
+        assert!(client.sent_commands.is_empty());
     }
 }

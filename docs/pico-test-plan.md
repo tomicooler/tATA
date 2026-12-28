@@ -41,7 +41,7 @@ A step-by-step checklist for verifying the **tATA Pico firmware** (`RP2040` / `R
 ## 2. Configuration & Flash Persistence
 
 - [ ] **Set config via SMS** (or via tATA Android app **Settings**):
-  - Send `$tATA/config/12345/phone:<YOUR_NUMBER>/pass:<NEW_PASS>/bootcall:on/dbg:on/bat:on/`
+  - Send `$tATA/config/12345/phone:<YOUR_NUMBER>/pass:<NEW_PASS>/powercall:on/dbg:on/bat:on/`
   - Confirm confirmation SMS arrives listing all settings **without** echoing the password.
 - [ ] **Invalid config rejected atomically:**
   - Send `$tATA/config/<NEW_PASS>/polls:999/` -> replies `Config error: ...` and existing settings remain unchanged.
@@ -49,8 +49,8 @@ A step-by-step checklist for verifying the **tATA Pico firmware** (`RP2040` / `R
   - Send `$tATA/location/wrongpass` -> no reply SMS sent.
 - [ ] **Persistence across reboot:**
   - Power-cycle the Pico (or reset) and verify logs show stored config loaded (not defaults).
-- [ ] **Boot call (`bootcall:on`):**
-  - Confirm the tracker dials `<YOUR_NUMBER>` shortly after init finishes.
+- [ ] **Power / boot call (`powercall:on`):**
+  - Confirm the tracker dials `<YOUR_NUMBER>` shortly after init finishes, and also when USB charging starts while running on battery (with 60 s cooldown).
   - Answer or reject and verify the device returns to idle cleanly (`NoCarrier` / `Busy`).
 
 ---
@@ -131,7 +131,7 @@ A step-by-step checklist for verifying the **tATA Pico firmware** (`RP2040` / `R
 - [ ] **SMS storage pruning:**
   - After exchanging several SMS messages (or lowering `keepsms:5`), verify logs show old SIM messages deleted and incoming SMS continue working reliably.
 - [ ] **Restore production configuration:**
-  - Set `checksecs:900`, `polls:60`, `keepsms:20`, and your preferred `bootcall` / `dbg` / `bat` / `service:on` values.
+  - Set `checksecs:900`, `polls:60`, `keepsms:20`, and your preferred `powercall` / `dbg` / `bat` / `service:on` values.
 - [ ] **24-hour battery soak test:**
   - Charge battery to 100%, unplug USB, and leave idle with `service:on` (`checksecs:900`, `polls:60`).
   - After 24 h, request location/status -> confirm device is still responsive and battery % matches expected drain (~30–40%/day on 600 mAh, ~10–12%/day on 2000 mAh).
