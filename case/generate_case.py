@@ -34,11 +34,11 @@ N_CORNER_ARC = 12  # segments per 90-deg outer corner
 N_CIRCLE = 32      # segments per circular hole
 
 X_IN = 122.0
-Y_IN = 72.0
+Y_IN = 77.0
 Z_IN = 34.0
 
 X_OUT = X_IN + 2.0 * WALL   # 127.0
-Y_OUT = Y_IN + 2.0 * WALL   # 77.0
+Y_OUT = Y_IN + 2.0 * WALL   # 82.0
 Z_OUT = Z_IN + FLOOR_T      # 36.5
 
 BOSS_SIZE = 7.5
@@ -61,8 +61,8 @@ LOGO_ENGRAVE_DEPTH = 0.60     # 3 layers @ 0.20 mm; leaves 2.40 mm solid lid thi
 LOGO_TARGET_W = 68.0          # mm wide, centered on lid (aspect ~1.354 -> ~50.2 mm tall)
 LOGO_BOX_X0 = 27.5            # outer planar patch bounds on lid top face
 LOGO_BOX_X1 = 99.5
-LOGO_BOX_Y0 = 11.4
-LOGO_BOX_Y1 = 65.6
+LOGO_BOX_Y0 = 13.9
+LOGO_BOX_Y1 = 68.1
 LOGO_PNG_REL = Path("app/tataicons/logo-watcher-sms-512x512.png")
 
 # Port specs (absolute coordinates)
@@ -101,11 +101,11 @@ INTERNAL_RIBS: List[Tuple[float, float, float, float, float]] = [
     (22.0, 28.0, 5.4, 7.0, 7.0),
     (56.0, 62.0, 5.4, 7.0, 7.0),
     # Speaker front stop rib (starts flush with front-right boss x_in = 7.5)
-    (7.5, 9.1, 46.0, 63.0, 8.0),
+    (7.5, 9.1, 46.0, 68.0, 8.0),
     # Speaker / Battery divider wall (5.4 mm wire notch at y_in = 40.6..46.0)
-    (30.0, 31.6, 46.0, 72.0, 14.0),
+    (30.0, 31.6, 46.0, 77.0, 14.0),
     # Rear battery stop wall (5.4 mm GNSS notch at y_in = 40.6..46.0)
-    (100.0, 101.6, 46.0, 72.0, 16.0),
+    (100.0, 101.6, 46.0, 77.0, 16.0),
 ]
 
 
@@ -1517,13 +1517,13 @@ def build_lid(flip_for_print: bool = True, logo_hierarchy=None) -> ManifoldMesh:
 # =============================================================================
 def build_battery_spacer() -> ManifoldMesh:
     """
-    L-shaped drop-in spacer (67.6 x 30.6 x 8.5 mm) with 53.6 x 16.0 mm pocket
+    L-shaped drop-in spacer (67.6 x 35.6 x 8.5 mm) with 53.6 x 16.0 mm pocket
     at the rear-inner corner so the current 52x15x8 mm battery sits snugly right
     beside the SIM868 Battery JST wire exit.
     """
     mesh = ManifoldMesh()
     sp_x = 67.6
-    sp_y = 30.6
+    sp_y = 35.6
     sp_h = 8.5
     x_step = sp_x - 53.6  # 14.0
     y_step = 16.0         # 16.0
@@ -1574,7 +1574,7 @@ def main() -> None:
     lid.write_binary_stl(lid_path)
 
     spacer = build_battery_spacer()
-    s_stats = spacer.verify("tata_case_battery_spacer", expected_bbox=(67.6, 30.6, 8.5))
+    s_stats = spacer.verify("tata_case_battery_spacer", expected_bbox=(67.6, 35.6, 8.5))
     spacer_path = out_dir / "tata_case_battery_spacer.stl"
     spacer.write_binary_stl(spacer_path)
 
