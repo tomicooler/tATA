@@ -85,7 +85,7 @@ defmt-print -e pico/target/thumbv6m-none-eabi/debug/tATA-pico serial --path /dev
 - Send AT commands via `utils::send_command_logged`.
 - When adding AT commands, comment the corresponding SIM800/SIM868 manual section (matching existing files) and add both serialization tests (`cmd_serialization_tests!`) and response parsing tests.
 - Register every expected Unsolicited Result Code in `urc::Urc` (`pico/pico-lib/src/urc.rs`); `atat` requires all URCs to be declared. Do **not** register command-reply prefixes that would collide with `atat` URC-first matching (e.g. `+CPIN`, `+CENG`).
-- SMS handling uses UCS2 (UTF-16 big-endian hex) encoding via `hexstr::UCS2HexString<N>`. Keep outgoing `$Tata/...` status SMS `<= 125` chars (`<= 501` UCS2-hex bytes) so payloads stay safely under SIM868's 512-byte line limit.
+- Incoming SMS reading uses UCS2 (UTF-16 big-endian hex) via `hexstr::UCS2HexString<N>` (`AT+CSCS="UCS2"`). Outgoing SMS temporarily switches to `AT+CSCS="IRA"` (with GSM 7-bit DCS `AT+CSMP=17,167,0,0`, up to 160 chars) and unconditionally restores `AT+CSCS="UCS2"` afterwards. SMS storage uses `AT+CPMS="MT","MT","MT"` (combined `SM` + `ME`) so pruning covers overflow messages too.
 - Check the PDFs in `docs/` (when present) or the WaveShare/SIMCom links in `pico/README.md` before guessing AT command syntax, timeouts, or response formats.
 
 ### Wire Protocol (`proto/tata.proto` & `protocol.rs`)

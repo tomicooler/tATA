@@ -128,7 +128,7 @@ Instead of `defmt-rtt`, the binary provides its own `#[defmt::global_logger]` th
    - Checks `AT+CLTS?`; if `0`, enables `AT+CLTS=1` and persists it to SIM868 NVRAM once via `AT&W` so future cold boots sync the modem RTC from GSM NITZ broadcasts on registration.
    - Waits for `AT+CPIN?` (`READY`) and voice/SMS registration (`AT+CREG?` = `1` home or `5` roaming).
    - Checks `AT+CSCLK?`; if not `2`, enables `AT+CSCLK=2` (automatic slow-clock sleep after 5 s UART inactivity).
-3. **Call & SMS init:** Configures `AT+CLIP=1`, audio channel/mic gain/bias (`call::init`), UCS2 text-mode SMS (`AT+CMGF=1`, `AT+CSCS="UCS2"`, `AT+CNMI=...`), and prunes old SIM SMS messages above `keep_n_sms`.
+3. **Call & SMS init:** Configures `AT+CLIP=1`, audio channel/mic gain/bias (`call::init`), text-mode SMS (`AT+CMGF=1`, `AT+CSMP=17,167,0,0` for GSM 7-bit DCS, `AT+CSCS="UCS2"` for incoming reads, `AT+CPMS="MT","MT","MT"` for combined SIM + phone storage, `AT+CNMI=...`), and prunes old SMS messages above `keep_n_sms` (clamped below total storage capacity so storage never wedges full).
 4. **Instant RTC sync (`Service::init`):** Reads `AT+CCLK?` from the SIM868 (~10 ms). If valid (`>= 2024-01-01T00:00:00Z`), sets `BoardClock`. Otherwise RTC sync is deferred without blocking boot — keeping `bootcall` latency low indoors — and automatically syncs on the first subsequent GPS fix (which also writes back to `AT+CCLK` for warm-reboot persistence) or incoming unread SMS (using the carrier SMSC timestamp).
 5. **Optional `bootcall`:** If `call_after_boot` is enabled and `phone_number` is non-empty, dials the paired number (with a 5-minute active-call timeout).
 
@@ -147,7 +147,7 @@ The main loop uses `select3(clock.wait_for_alarm(), URC_EVENTS.receive(), call_t
   3. **If GPS has no fix:** queries raw serving + strongest neighboring GSM cell towers locally via `AT+CENG=3` → `AT+CENG?` → `AT+CENG=0` (`gsm::get_cell_towers`, **zero GPRS/mobile data required**). Stores up to 6 cells in memory (`last_cells`) to include in status SMS replies.
 - **SMS handling (`handle_sms`):**
   - Decodes UCS2 incoming SMS via `AT+CMGR`, syncs unsynced RTC from the SMSC timestamp, routes `$Tata/<base64url>` (`TataCommand`), `$tATA/config/<pw>/...` (atomic key-value update), or `$tATA/<cmd>/<pw>` (human commands), then prunes old messages via `prune_old_sms`.
-  - Outgoing `$Tata/...` status SMS caps `cell_towers` to at most 3 towers and trims trailing neighbors if needed to stay `<= 125` chars (`<= 501` UCS2-hex bytes, safely below SIM868's 512-byte line limit). `send_sms` aborts `AtSMSData` if `AtSMSSend` (`AT+CMGS`) fails to return the `> ` prompt.
+  - Outgoing SMS temporarily switches TE charset to `AT+CSCS="IRA"` (GSM 7-bit, up to 160 chars / 161 bytes on UART) and unconditionally restores `AT+CSCS="UCS2"` afterwards so incoming `+CMGR` decoding stays unchanged. Outgoing `$Tata/...` status SMS caps `cell_towers` to at most 3 towers and trims trailing neighbors if needed to stay `<= 160` chars. `send_sms` aborts `AtSMSData` if `AtSMSSend` (`AT+CMGS`) fails to return the `> ` prompt.
 - **Incoming calls (`+CLIP`):** `ClipUrc.type_` is parsed as `u8` (supporting withheld `128` and non-standard carrier address types). If `phone_number` is non-empty and matches the caller, waits 2 s, answers (`ATA`), and starts the 5-minute call timer; otherwise hangs up immediately (`ATH`).
 
 ## Host Testing Architecture
