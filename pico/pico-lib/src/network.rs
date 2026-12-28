@@ -13,6 +13,12 @@ use crate::utils::send_command_logged;
 #[at_cmd("AT", NoResponse, cmd_prefix = "", timeout_ms = 5000)]
 pub struct AtInit;
 
+/// Short-timeout `AT` probe used to confirm UART responsiveness after waking SIM868 from
+/// `AT+CSCLK=2` auto-sleep.
+#[derive(Clone, Debug, Format, AtatCmd)]
+#[at_cmd("AT", NoResponse, cmd_prefix = "", timeout_ms = 250)]
+pub struct AtWake;
+
 // 2.2.7 ATE Set Command Echo Mode
 //  ATE1 - Echo On
 //  ATE0 - Echo Off
@@ -163,6 +169,13 @@ pub enum Functionality {
 #[derive(Clone, Debug, Format, AtatCmd)]
 #[at_cmd("+CSCLK?", SlowClockResponse)]
 pub struct AtConfigureSlowClockRead;
+
+// AT+CSCLK=<mode>
+#[derive(Clone, Debug, Format, AtatCmd)]
+#[at_cmd("+CSCLK", NoResponse)]
+pub struct AtConfigureSlowClockWrite {
+    pub mode: SlowClockMode,
+}
 
 // +CSCLK: <mode>
 #[derive(Debug, Format, Clone, AtatResp, PartialEq)]
@@ -374,18 +387,10 @@ pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(client: &mu
             }
         }
 
-        if let Ok(v) = send_command_logged(
-            client,
-            &AtConfigureSlowClockRead,
-            "AtConfigureSlowClockRead",
-        )
-        .await
-        {
-            info!("  {:?}", v);
-        }
-
         // Enable NITZ network time sync (AT+CLTS=1) and persist to SIM868 NVRAM once so
         // future cold boots automatically sync the modem RTC upon network registration.
+        // Note: AT+CSCLK=2 is intentionally configured *after* this block so AT&W does not
+        // persist slow-clock sleep into NVRAM.
         if let Ok(v) =
             send_command_logged(client, &AtLocalTimestampRead, "AtLocalTimestampRead").await
             && v.mode == 0
@@ -473,6 +478,34 @@ pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(client: &mu
             info!("  {:?}", v);
         }
 
+        // 5. Enable SIM868 automatic slow-clock sleep (AT+CSCLK=2, requires fixed baud rate set
+        // above). The modem automatically drops from ~14 mA GSM idle to ~1 mA sleep after 5 s
+        // of UART inactivity while still waking on incoming calls, SMS, and UART TX bytes.
+        let need_csclk = match send_command_logged(
+            client,
+            &AtConfigureSlowClockRead,
+            "AtConfigureSlowClockRead",
+        )
+        .await
+        {
+            Ok(v) => {
+                info!("  {:?}", v);
+                v.mode != SlowClockMode::EnableSlowClockAuto
+            }
+            Err(_) => true,
+        };
+        if need_csclk {
+            send_command_logged(
+                client,
+                &AtConfigureSlowClockWrite {
+                    mode: SlowClockMode::EnableSlowClockAuto,
+                },
+                "AtConfigureSlowClockWrite AUTO",
+            )
+            .await
+            .ok();
+        }
+
         return;
     }
 }
@@ -487,6 +520,10 @@ mod tests {
     cmd_serialization_tests! {
         test_at_init: (
             AtInit,
+            "AT\r",
+        ),
+        test_at_wake: (
+            AtWake,
             "AT\r",
         ),
         test_set_command_echo_off: (
@@ -544,6 +581,18 @@ mod tests {
         test_configure_slow_clock_read: (
             AtConfigureSlowClockRead,
             "AT+CSCLK?\r",
+        ),
+        test_configure_slow_clock_write_disable: (
+            AtConfigureSlowClockWrite {
+                mode: SlowClockMode::DisableSlowClock,
+            },
+            "AT+CSCLK=0\r",
+        ),
+        test_configure_slow_clock_write_auto: (
+            AtConfigureSlowClockWrite {
+                mode: SlowClockMode::EnableSlowClockAuto,
+            },
+            "AT+CSCLK=2\r",
         ),
         test_local_timestamp_read: (
             AtLocalTimestampRead,
@@ -722,7 +771,6 @@ mod tests {
         client.results.push_back(Ok(b"")); // AT+IPR=115200
         client.results.push_back(Ok(b"0")); // AT+CFUN? minimum
         client.results.push_back(Ok(b"")); // AT+CFUN=1
-        client.results.push_back(Ok(b"0")); // AT+CSCLK?
         client.results.push_back(Ok(b"0")); // AT+CLTS? -> disabled, so enable + save
         client.results.push_back(Ok(b"")); // AT+CLTS=1
         client.results.push_back(Ok(b"")); // AT&W
@@ -731,6 +779,8 @@ mod tests {
         client.results.push_back(Ok(b"0,1")); // AT+CREG? Registered
         client.results.push_back(Ok(b"19,0")); // AT+CSQ
         client.results.push_back(Ok(b"0,0,\"PANNON GSM\"")); // AT+COPS?
+        client.results.push_back(Ok(b"0")); // AT+CSCLK? -> disabled, so enable AUTO
+        client.results.push_back(Ok(b"")); // AT+CSCLK=2
 
         let mut pico = crate::at::tests::PicoMock::default();
         init(&mut client, &mut pico).await;
@@ -756,7 +806,6 @@ mod tests {
                 "AT+IPR=115200\r",
                 "AT+CFUN?\r",
                 "AT+CFUN=1\r",
-                "AT+CSCLK?\r",
                 "AT+CLTS?\r",
                 "AT+CLTS=1\r",
                 "AT&W\r",
@@ -765,6 +814,8 @@ mod tests {
                 "AT+CREG?\r",
                 "AT+CSQ\r",
                 "AT+COPS?\r",
+                "AT+CSCLK?\r",
+                "AT+CSCLK=2\r",
             ]
         );
     }
@@ -784,12 +835,12 @@ mod tests {
         client.results.push_back(Ok(b"")); // ATE0
         client.results.push_back(Ok(b"")); // AT+IPR=115200
         client.results.push_back(Ok(b"1")); // AT+CFUN? full
-        client.results.push_back(Ok(b"0")); // AT+CSCLK?
         client.results.push_back(Ok(b"1")); // AT+CLTS? already enabled
         client.results.push_back(Ok(b"READY")); // AT+CPIN?
         client.results.push_back(Ok(b"0,5")); // AT+CREG? RegisteredRoaming
         client.results.push_back(Ok(b"25,0")); // AT+CSQ
         client.results.push_back(Ok(b"0,0,\"PANNON GSM\"")); // AT+COPS?
+        client.results.push_back(Ok(b"2")); // AT+CSCLK? already auto
 
         let mut pico = crate::at::tests::PicoMock::default();
         init(&mut client, &mut pico).await;
@@ -798,6 +849,7 @@ mod tests {
         assert_eq!(0, pico.power_off_calls);
         assert!(client.sent_commands.iter().any(|c| c == "AT+CFUN=1,1\r"));
         assert!(!client.sent_commands.iter().any(|c| c == "AT+CLTS=1\r"));
+        assert!(!client.sent_commands.iter().any(|c| c == "AT+CSCLK=2\r"));
     }
 
     #[tokio::test]

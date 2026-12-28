@@ -6,7 +6,6 @@ use core::cell::UnsafeCell;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use embassy_executor::Spawner;
 use embassy_futures::join::join;
 use embassy_futures::select::select;
 use embassy_rp::Peri;
@@ -16,8 +15,7 @@ use embassy_rp::usb::{Driver, InterruptHandler};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_usb::class::cdc_acm::{CdcAcmClass, State as CdcAcmState};
-use embassy_usb::{Builder, Config as UsbConfig, UsbDevice};
-use static_cell::StaticCell;
+use embassy_usb::{Builder, Config as UsbConfig};
 
 // ---------------------------------------------------------------------------
 // SEGGER RTT control block & up-channel (matches `defmt-rtt` layout)
@@ -263,6 +261,19 @@ unsafe impl Sync for UsbRingCell {}
 
 static USB_RING: UsbRingCell = UsbRingCell(UnsafeCell::new(UsbRing::new()));
 static USB_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+static USB_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_usb_active(active: bool) {
+    USB_ACTIVE.store(active, Ordering::Release);
+    if !active {
+        critical_section::with(|_| unsafe {
+            let ring = &mut *USB_RING.0.get();
+            ring.read = ring.write;
+            ring.stage = ring.write;
+            ring.overflowed = false;
+        });
+    }
+}
 
 fn pop_usb_chunk(out: &mut [u8]) -> usize {
     critical_section::with(|_| {
@@ -281,6 +292,7 @@ struct Logger;
 
 struct DualEncoder {
     taken: AtomicBool,
+    staging_usb: UnsafeCell<bool>,
     cs_restore: UnsafeCell<critical_section::RestoreState>,
     encoder: UnsafeCell<defmt::Encoder>,
 }
@@ -291,6 +303,7 @@ impl DualEncoder {
     const fn new() -> Self {
         Self {
             taken: AtomicBool::new(false),
+            staging_usb: UnsafeCell::new(false),
             cs_restore: UnsafeCell::new(critical_section::RestoreState::invalid()),
             encoder: UnsafeCell::new(defmt::Encoder::new()),
         }
@@ -304,26 +317,35 @@ impl DualEncoder {
         }
         self.taken.store(true, Ordering::Relaxed);
 
+        let stage_usb = USB_ACTIVE.load(Ordering::Acquire);
         unsafe {
             self.cs_restore.get().write(restore);
+            self.staging_usb.get().write(stage_usb);
             let ring = &mut *USB_RING.0.get();
-            ring.start_frame();
+            if stage_usb {
+                ring.start_frame();
+            }
 
             let encoder = &mut *self.encoder.get();
             encoder.start_frame(|b| {
                 _SEGGER_RTT.up_channel.write_all(b);
-                ring.stage_bytes(b);
+                if stage_usb {
+                    ring.stage_bytes(b);
+                }
             });
         }
     }
 
     unsafe fn write(&self, bytes: &[u8]) {
         unsafe {
+            let stage_usb = *self.staging_usb.get();
             let ring = &mut *USB_RING.0.get();
             let encoder = &mut *self.encoder.get();
             encoder.write(bytes, |b| {
                 _SEGGER_RTT.up_channel.write_all(b);
-                ring.stage_bytes(b);
+                if stage_usb {
+                    ring.stage_bytes(b);
+                }
             });
         }
     }
@@ -338,13 +360,20 @@ impl DualEncoder {
         }
 
         let committed = unsafe {
+            let stage_usb = *self.staging_usb.get();
             let ring = &mut *USB_RING.0.get();
             let encoder = &mut *self.encoder.get();
             encoder.end_frame(|b| {
                 _SEGGER_RTT.up_channel.write_all(b);
-                ring.stage_bytes(b);
+                if stage_usb {
+                    ring.stage_bytes(b);
+                }
             });
-            let committed = ring.commit_frame();
+            let committed = if stage_usb {
+                ring.commit_frame()
+            } else {
+                false
+            };
             let restore = self.cs_restore.get().read();
             self.taken.store(false, Ordering::Relaxed);
             critical_section::release(restore);
@@ -378,14 +407,14 @@ unsafe impl defmt::Logger for Logger {
 }
 
 // ---------------------------------------------------------------------------
-// USB CDC-ACM tasks (RP2040 / RP2350)
+// USB CDC-ACM runner (RP2040 / RP2350), dynamically gated on VBUS
 // ---------------------------------------------------------------------------
 
-pub fn spawn_usb(
-    spawner: &Spawner,
-    usb_peripheral: Peri<'static, USB>,
-    irq: impl Binding<embassy_rp::interrupt::typelevel::USBCTRL_IRQ, InterruptHandler<USB>> + 'static,
-) {
+/// Runs the USB CDC-ACM device and `defmt` log streamer until cancelled (e.g. when VBUS drops).
+pub async fn run_usb_cdc<'d>(
+    usb_peripheral: Peri<'d, USB>,
+    irq: impl Binding<embassy_rp::interrupt::typelevel::USBCTRL_IRQ, InterruptHandler<USB>>,
+) -> ! {
     let driver = Driver::new(usb_peripheral, irq);
 
     let mut config = UsbConfig::new(0xc0de, 0xcafe);
@@ -399,38 +428,23 @@ pub fn spawn_usb(
     config.device_protocol = 0x01;
     config.composite_with_iads = true;
 
-    static CONFIG_DESC: StaticCell<[u8; 256]> = StaticCell::new();
-    static BOS_DESC: StaticCell<[u8; 256]> = StaticCell::new();
-    static CONTROL_BUF: StaticCell<[u8; 64]> = StaticCell::new();
-    static CDC_STATE: StaticCell<CdcAcmState<'static>> = StaticCell::new();
+    let mut config_desc = [0u8; 256];
+    let mut bos_desc = [0u8; 256];
+    let mut control_buf = [0u8; 64];
+    let mut cdc_state = CdcAcmState::new();
 
     let mut builder = Builder::new(
         driver,
         config,
-        CONFIG_DESC.init([0; 256]),
-        BOS_DESC.init([0; 256]),
+        &mut config_desc,
+        &mut bos_desc,
         &mut [],
-        CONTROL_BUF.init([0; 64]),
+        &mut control_buf,
     );
 
-    let class = CdcAcmClass::new(
-        &mut builder,
-        CDC_STATE.init(CdcAcmState::new()),
-        MAX_PACKET_SIZE as u16,
-    );
-    let usb = builder.build();
+    let class = CdcAcmClass::new(&mut builder, &mut cdc_state, MAX_PACKET_SIZE as u16);
+    let mut usb = builder.build();
 
-    spawner.spawn(usb_device_task(usb).unwrap());
-    spawner.spawn(usb_cdc_task(class).unwrap());
-}
-
-#[embassy_executor::task]
-async fn usb_device_task(mut usb: UsbDevice<'static, Driver<'static, USB>>) -> ! {
-    usb.run().await
-}
-
-#[embassy_executor::task]
-async fn usb_cdc_task(class: CdcAcmClass<'static, Driver<'static, USB>>) -> ! {
     let (mut tx, mut rx, control) = class.split_with_control();
 
     let tx_fut = async {
@@ -472,6 +486,6 @@ async fn usb_cdc_task(class: CdcAcmClass<'static, Driver<'static, USB>>) -> ! {
         }
     };
 
-    join(tx_fut, rx_fut).await;
+    join(usb.run(), join(tx_fut, rx_fut)).await;
     unreachable!()
 }
