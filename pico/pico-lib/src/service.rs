@@ -1112,6 +1112,7 @@ mod tests {
         let resp = cmgr_response("REC UNREAD", "+36301234567", "$tATA/service off/12345");
         let mut client = ClientMock::default();
         client.results.push_back(Ok(resp.as_bytes()));
+        client.results.push_back(Ok(resp.as_bytes())); // mark-read
         push_no_prune(&mut client);
 
         service
@@ -1133,12 +1134,13 @@ mod tests {
             let resp = cmgr_response("REC UNREAD", "+36301234567", body);
             let mut client = ClientMock::default();
             client.results.push_back(Ok(resp.as_bytes()));
+            client.results.push_back(Ok(resp.as_bytes())); // mark-read
             push_no_prune(&mut client);
             service
                 .handle_sms(&mut client, &mut pico, &mut store, 1)
                 .await;
             assert!(service.cfg.service_enabled);
-            assert_eq!(client.sent_commands.len(), 2);
+            assert_eq!(client.sent_commands.len(), 3);
         }
         assert!(store.saved_configs.is_empty());
     }
@@ -1152,6 +1154,7 @@ mod tests {
         let resp = cmgr_response("REC UNREAD", long_sender, "$tATA/service off/12345");
         let mut client = ClientMock::default();
         client.results.push_back(Ok(resp.as_bytes()));
+        client.results.push_back(Ok(resp.as_bytes())); // mark-read
         push_no_prune(&mut client);
 
         service
@@ -1175,6 +1178,7 @@ mod tests {
         let off_resp = cmgr_response("REC UNREAD", "+36301234567", "$tATA/service off/12345");
         let mut client = ClientMock::default();
         client.results.push_back(Ok(off_resp.as_bytes()));
+        client.results.push_back(Ok(off_resp.as_bytes())); // mark-read
         push_no_prune(&mut client);
         service
             .handle_sms(&mut client, &mut pico, &mut store, 1)
@@ -1185,6 +1189,7 @@ mod tests {
         let park_on = cmgr_response("REC UNREAD", "+36301234567", "$tATA/park on/12345");
         let mut client = ClientMock::default();
         client.results.push_back(Ok(park_on.as_bytes()));
+        client.results.push_back(Ok(park_on.as_bytes())); // mark-read
         push_no_prune(&mut client);
         service
             .handle_sms(&mut client, &mut pico, &mut store, 2)
@@ -1196,6 +1201,7 @@ mod tests {
         let park_off = cmgr_response("REC UNREAD", "+36301234567", "$tATA/park off/12345");
         let mut client = ClientMock::default();
         client.results.push_back(Ok(park_off.as_bytes()));
+        client.results.push_back(Ok(park_off.as_bytes())); // mark-read
         push_no_prune(&mut client);
         service
             .handle_sms(&mut client, &mut pico, &mut store, 3)
@@ -1215,6 +1221,7 @@ mod tests {
         let resp = cmgr_response("REC UNREAD", "+36301234567", body);
         let mut client = ClientMock::default();
         client.results.push_back(Ok(resp.as_bytes()));
+        client.results.push_back(Ok(resp.as_bytes())); // mark-read
         push_sms_ok(&mut client);
         push_no_prune(&mut client);
 
@@ -1234,18 +1241,19 @@ mod tests {
 
         let expected_reply = "phone:+36307654321\ndbg:off\npolls:180\nchecksecs:10800\nbat:off\npowercall:off\nkeepsms:5\nservice:on";
         assert!(!expected_reply.contains("98765"));
-        assert_eq!(client.sent_commands[3], format!("{expected_reply}\x1a"));
+        assert_eq!(client.sent_commands[4], format!("{expected_reply}\x1a"));
 
         // Old password must now be rejected.
         let bad = cmgr_response("REC UNREAD", "+36301234567", "$tATA/config/12345/dbg:on/");
         let mut client = ClientMock::default();
         client.results.push_back(Ok(bad.as_bytes()));
+        client.results.push_back(Ok(bad.as_bytes())); // mark-read
         push_no_prune(&mut client);
         service
             .handle_sms(&mut client, &mut pico, &mut store, 2)
             .await;
         assert!(!service.cfg.debug_alerts);
-        assert_eq!(client.sent_commands.len(), 2);
+        assert_eq!(client.sent_commands.len(), 3);
     }
 
     #[tokio::test]
@@ -1266,6 +1274,7 @@ mod tests {
             let resp = cmgr_response("REC UNREAD", "+36301234567", body);
             let mut client = ClientMock::default();
             client.results.push_back(Ok(resp.as_bytes()));
+            client.results.push_back(Ok(resp.as_bytes())); // mark-read
             push_sms_ok(&mut client);
             push_no_prune(&mut client);
             service
@@ -1503,6 +1512,7 @@ mod tests {
         let resp = cmgr_response("REC UNREAD", "+36301234567", &get_cmd);
         let mut client = ClientMock::default();
         client.results.push_back(Ok(resp.as_bytes()));
+        client.results.push_back(Ok(resp.as_bytes())); // mark-read
         push_sms_ok(&mut client);
         push_no_prune(&mut client);
 
@@ -1535,6 +1545,7 @@ mod tests {
         let resp = cmgr_response("REC UNREAD", "+36301234567", &set_cmd);
         let mut client = ClientMock::default();
         client.results.push_back(Ok(resp.as_bytes()));
+        client.results.push_back(Ok(resp.as_bytes())); // mark-read
         push_sms_ok(&mut client);
         push_no_prune(&mut client);
 
@@ -1565,6 +1576,7 @@ mod tests {
         let resp = cmgr_response("REC UNREAD", "+36301234567", &bad_cmd);
         let mut client = ClientMock::default();
         client.results.push_back(Ok(resp.as_bytes()));
+        client.results.push_back(Ok(resp.as_bytes())); // mark-read
         push_sms_ok(&mut client);
         push_no_prune(&mut client);
 
@@ -1604,6 +1616,7 @@ mod tests {
         let resp = cmgr_response("REC UNREAD", "+36301234567", &park_cmd);
         let mut client = ClientMock::default();
         client.results.push_back(Ok(resp.as_bytes()));
+        client.results.push_back(Ok(resp.as_bytes())); // mark-read
         push_sms_ok(&mut client);
         push_no_prune(&mut client);
 
@@ -1627,6 +1640,7 @@ mod tests {
         let resp = cmgr_response("REC UNREAD", "+36301234567", &svc_cmd);
         let mut client = ClientMock::default();
         client.results.push_back(Ok(resp.as_bytes()));
+        client.results.push_back(Ok(resp.as_bytes())); // mark-read
         push_sms_ok(&mut client);
         push_no_prune(&mut client);
 
@@ -1692,6 +1706,7 @@ mod tests {
         );
         let mut client = ClientMock::default();
         client.results.push_back(Ok(set_resp.as_bytes()));
+        client.results.push_back(Ok(set_resp.as_bytes())); // mark-read
         push_sms_ok(&mut client);
         push_no_prune(&mut client);
         service
@@ -1702,6 +1717,7 @@ mod tests {
         let clear_resp = cmgr_response("REC UNREAD", "+36301234567", "$tATA/config/12345/phone:/");
         let mut client = ClientMock::default();
         client.results.push_back(Ok(clear_resp.as_bytes()));
+        client.results.push_back(Ok(clear_resp.as_bytes())); // mark-read
         push_sms_ok(&mut client);
         push_no_prune(&mut client);
         service
@@ -1722,6 +1738,7 @@ mod tests {
         let proto_resp = cmgr_response("REC UNREAD", "+36301234567", &clear_proto);
         let mut client = ClientMock::default();
         client.results.push_back(Ok(proto_resp.as_bytes()));
+        client.results.push_back(Ok(proto_resp.as_bytes())); // mark-read
         push_sms_ok(&mut client);
         push_no_prune(&mut client);
         service
@@ -1802,11 +1819,13 @@ mod tests {
             b"+CMGL: 20,\"REC UNREAD\",\"+36301234567\",\"\",\"26/12/28,15:58:40+04\"\r\n$tATA/service off/12345\r\n+CMGL: 21,\"REC UNREAD\",\"+36301234567\",\"\",\"26/12/28,15:59:41+04\"\r\n$tATA/park on/12345\r\n",
         ));
         client.results.push_back(Ok(b""));
-        // handle_sms_inner(20) -> AT+CMGR=20
+        // handle_sms_inner(20) -> AT+CMGR=20,1 + mark-read AT+CMGR=20
         let sms20 = cmgr_response("REC UNREAD", "+36301234567", "$tATA/service off/12345");
         client.results.push_back(Ok(sms20.as_bytes()));
-        // handle_sms_inner(21) -> AT+CMGR=21
+        client.results.push_back(Ok(sms20.as_bytes()));
+        // handle_sms_inner(21) -> AT+CMGR=21,1 + mark-read AT+CMGR=21
         let sms21 = cmgr_response("REC UNREAD", "+36301234567", "$tATA/park on/12345");
+        client.results.push_back(Ok(sms21.as_bytes()));
         client.results.push_back(Ok(sms21.as_bytes()));
         // Single prune_old_sms at the end
         push_no_prune(&mut client);
