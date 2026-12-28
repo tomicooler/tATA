@@ -55,14 +55,14 @@ All tasks run cooperatively on a single `embassy-executor` thread-mode executor:
 ```mermaid
 flowchart TB
     subgraph Logging["Dual defmt Logger (logger.rs)"]
-        RTT["SEGGER RTT (_SEGGER_RTT, 1 KiB)"]
+        RTT["SEGGER RTT (_SEGGER_RTT, 4 KiB)"]
         USBRing["Frame-atomic Ring (4 KiB)"]
         USBPwr["usb_power_task (VBUS GP24 gated)"]
         USBRing --> USBPwr
     end
 
     subgraph Modem["SIM868 UART0 + atat"]
-        UART_RX["BufferedUartRx (512 B)"]
+        UART_RX["BufferedUartRx (1 KiB, P0 IRQ)"]
         UART_TX["WakingAtatClient + ReliableUartTx (1 KiB TX_BUF)"]
         Ingress["ingress_task (atat::Ingress)"]
         URCChan["URC_CHANNEL (PubSub, cap 16)"]
@@ -92,7 +92,7 @@ flowchart TB
 
 Instead of `defmt-rtt`, the binary provides its own `#[defmt::global_logger]` that mirrors every `rzcobs`-encoded `defmt` frame to two outputs simultaneously:
 
-- **SEGGER RTT:** Exports `_SEGGER_RTT` in SRAM with `.data.defmt-rtt.NAME` (`"defmt\0"`, kept in RAM so it remains readable while XIP flash is disabled during flash writes) and `.uninit.defmt-rtt.BUFFER` (1 KiB). Non-blocking when no debugger is attached; switches to blocking only when `probe-rs` sets `MODE_BLOCK_IF_FULL`.
+- **SEGGER RTT:** Exports `_SEGGER_RTT` in SRAM with `.data.defmt-rtt.NAME` (`"defmt\0"`, kept in RAM so it remains readable while XIP flash is disabled during flash writes) and `.uninit.defmt-rtt.BUFFER` (4 KiB). Always non-blocking inside `write_all` (trimming on full when a probe is attached, rather than spin-waiting inside `defmt`'s global critical section) so a slow SWD poll can never lock out `UART0_IRQ` and overflow the 32-byte PL011 RX FIFO. (`flush()` still drains on explicit flushes such as panics.)
 - **USB CDC-ACM (`/dev/ttyACM0`):** Stages each `defmt` frame into a 4 KiB power-of-two ring buffer (only while `USB_ACTIVE` is true) and commits atomically on `end_frame` (dropping whole frames on overflow so `rzcobs` framing never corrupts). `usb_power_task` monitors `PIN_24` (VBUS sense) and runs `logger::run_usb_cdc` only while USB power is connected—draining frames with Zero-Length Packet (ZLP) termination on 64-byte boundaries and discarding host-to-device RX packets (e.g. Linux `ModemManager` probes). `embassy-usb` is built with `default-features = false` and without the `defmt` feature to prevent log feedback loops.
 
 ## Battery & Low-Power Optimizations

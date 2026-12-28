@@ -30,7 +30,7 @@ use embassy_rp::clocks::{RtcClkConfig, RtcClkSrc};
 use embassy_rp::config::Config as RpConfig;
 use embassy_rp::flash::{Async as FlashAsync, Flash};
 use embassy_rp::gpio::{Input, Level, Output, Pull};
-use embassy_rp::interrupt::InterruptExt;
+use embassy_rp::interrupt::{InterruptExt, Priority};
 use embassy_rp::pac;
 #[cfg(feature = "rp2350")]
 use embassy_rp::peripherals::POWMAN;
@@ -144,16 +144,20 @@ async fn main(spawner: Spawner) {
 
     static INGRESS_BUF: StaticCell<[u8; INGRESS_BUF_SIZE]> = StaticCell::new();
     static TX_BUF: StaticCell<[u8; 1024]> = StaticCell::new();
-    static RX_BUF: StaticCell<[u8; 512]> = StaticCell::new();
+    static RX_BUF: StaticCell<[u8; 1024]> = StaticCell::new();
     let uart = BufferedUart::new(
         uart,
         tx_pin,
         rx_pin,
         Irqs,
         TX_BUF.init([0; 1024]),
-        RX_BUF.init([0; 512]),
+        RX_BUF.init([0; 1024]),
         uart::Config::default(),
     );
+    // Keep UART0_IRQ at highest priority so 115200-baud bursts (e.g. NITZ URCs, +CMGR, +CENG)
+    // always preempt USB / GPIO / DMA interrupts before the 32-byte PL011 RX FIFO can overflow.
+    embassy_rp::interrupt::UART0_IRQ.set_priority(Priority::P0);
+    embassy_rp::interrupt::USBCTRL_IRQ.set_priority(Priority::P2);
     let (writer, reader) = uart.split();
     let writer = ReliableUartTx(writer);
 
