@@ -274,7 +274,9 @@ pub async fn set_modem_clock_utc<T: atat::asynch::AtatClient>(client: &mut T, un
 #[cfg(test)]
 extern crate std;
 
-const FIXED_BAUD_RATE: u32 = 115_200;
+/// Fixed SIM868 UART baud rate (38400 baud = exact 0.000% divisor error on 12 MHz XOSC,
+/// 3x wider bit period and 8.33 ms PL011 32-byte RX FIFO headroom vs 115200 baud).
+pub const FIXED_BAUD_RATE: u32 = 38_400;
 const AT_SYNC_ATTEMPTS: u8 = 3;
 const SIM_READY_ATTEMPTS: u8 = 10;
 const NETWORK_REG_ATTEMPTS: u8 = 30;
@@ -579,8 +581,8 @@ mod tests {
             "AT+CPOWD=1\r",
         ),
         test_set_fixed_baud_rate_write: (
-            AtSetFixedBaudRateWrite { rate: 115_200 },
-            "AT+IPR=115200\r",
+            AtSetFixedBaudRateWrite { rate: 38_400 },
+            "AT+IPR=38400\r",
         ),
         test_configure_slow_clock_read: (
             AtConfigureSlowClockRead,
@@ -772,7 +774,7 @@ mod tests {
         }
         client.results.push_back(Ok(b"")); // AT succeeds after power_on
         client.results.push_back(Ok(b"")); // ATE0
-        client.results.push_back(Ok(b"")); // AT+IPR=115200
+        client.results.push_back(Ok(b"")); // AT+IPR=38400
         client.results.push_back(Ok(b"0")); // AT+CFUN? minimum
         client.results.push_back(Ok(b"")); // AT+CFUN=1
         client.results.push_back(Ok(b"0")); // AT+CLTS? -> disabled, so enable + save
@@ -803,7 +805,7 @@ mod tests {
                 "AT\r",
                 "AT\r",
                 "ATE0\r",
-                "AT+IPR=115200\r",
+                "AT+IPR=38400\r",
                 "AT+CFUN?\r",
                 "AT+CFUN=1\r",
                 "AT+CLTS?\r",
@@ -860,7 +862,7 @@ mod tests {
         // Pass 3: freshly booted modem responds immediately without ever calling power_off().
         client.results.push_back(Ok(b"")); // AT
         client.results.push_back(Ok(b"")); // ATE0
-        client.results.push_back(Ok(b"")); // AT+IPR=115200
+        client.results.push_back(Ok(b"")); // AT+IPR=38400
         client.results.push_back(Ok(b"1")); // AT+CFUN? full
         client.results.push_back(Ok(b"1")); // AT+CLTS? enabled
         client.results.push_back(Ok(b"READY")); // AT+CPIN?
@@ -880,7 +882,7 @@ mod tests {
         let mut client = crate::at::tests::ClientMock::default();
         client.results.push_back(Ok(b"")); // AT
         client.results.push_back(Ok(b"")); // ATE0
-        client.results.push_back(Ok(b"")); // AT+IPR=115200
+        client.results.push_back(Ok(b"")); // AT+IPR=38400
         client.results.push_back(Ok(b"0")); // AT+CFUN? minimum
         client.results.push_back(Err(atat::InternalError::Error)); // AT+CFUN=1 fails
         client.results.push_back(Ok(b"")); // AT+CFUN=1,1 succeeds
@@ -888,7 +890,7 @@ mod tests {
         // Second pass succeeds cleanly without PWRKEY toggles.
         client.results.push_back(Ok(b"")); // AT
         client.results.push_back(Ok(b"")); // ATE0
-        client.results.push_back(Ok(b"")); // AT+IPR=115200
+        client.results.push_back(Ok(b"")); // AT+IPR=38400
         client.results.push_back(Ok(b"1")); // AT+CFUN? full
         client.results.push_back(Ok(b"1")); // AT+CLTS? already enabled
         client.results.push_back(Ok(b"READY")); // AT+CPIN?

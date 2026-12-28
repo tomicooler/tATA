@@ -3,7 +3,7 @@ resolver = "3"
 members = ["app", "pico-lib"]
 
 # Optimize dev builds so `defmt`, `atat`, and `embassy-rp` keep critical sections well below the
-# 2.78 ms PL011 32-byte UART0 RX FIFO fill time at 115200 baud even at 12 MHz battery clock,
+# 8.33 ms PL011 32-byte UART0 RX FIFO fill time at 38400 baud even at 12 MHz battery clock,
 # while preserving full debug symbols for `probe-rs` and `defmt-print`.
 [profile.dev]
 opt-level = "s"
