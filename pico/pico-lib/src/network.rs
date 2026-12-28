@@ -328,6 +328,39 @@ async fn soft_reset_module<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
     pico.power_on().await;
 }
 
+/// Enables SIM868 automatic slow-clock sleep (`AT+CSCLK=2`, requires a fixed baud rate set via
+/// `AT+IPR`). The modem automatically drops from ~14 mA GSM idle to ~1 mA sleep after 5 s of
+/// UART inactivity while still waking on incoming calls, SMS, and UART TX bytes.
+///
+/// Called at the end of `Service::init` (after `call::init`, `sms::init`, and `bootcall`) so
+/// entering `AT+CSCLK=2` cannot swallow immediately-following setup commands such as `AT+CLIP=1`.
+pub async fn enable_auto_sleep<T: atat::asynch::AtatClient>(client: &mut T) {
+    let need_csclk = match send_command_logged(
+        client,
+        &AtConfigureSlowClockRead,
+        "AtConfigureSlowClockRead",
+    )
+    .await
+    {
+        Ok(v) => {
+            info!("  {:?}", v);
+            v.mode != SlowClockMode::EnableSlowClockAuto
+        }
+        Err(_) => true,
+    };
+    if need_csclk {
+        send_command_logged(
+            client,
+            &AtConfigureSlowClockWrite {
+                mode: SlowClockMode::EnableSlowClockAuto,
+            },
+            "AtConfigureSlowClockWrite AUTO",
+        )
+        .await
+        .ok();
+    }
+}
+
 pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(client: &mut T, pico: &mut U) {
     loop {
         // 1. Probe AT first (handles autobauding and avoids toggling an already-on module).
@@ -475,34 +508,6 @@ pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(client: &mu
             send_command_logged(client, &AtOperatorSelectionRead, "AtOperatorSelectionRead").await
         {
             info!("  {:?}", v);
-        }
-
-        // 5. Enable SIM868 automatic slow-clock sleep (AT+CSCLK=2, requires fixed baud rate set
-        // above). The modem automatically drops from ~14 mA GSM idle to ~1 mA sleep after 5 s
-        // of UART inactivity while still waking on incoming calls, SMS, and UART TX bytes.
-        let need_csclk = match send_command_logged(
-            client,
-            &AtConfigureSlowClockRead,
-            "AtConfigureSlowClockRead",
-        )
-        .await
-        {
-            Ok(v) => {
-                info!("  {:?}", v);
-                v.mode != SlowClockMode::EnableSlowClockAuto
-            }
-            Err(_) => true,
-        };
-        if need_csclk {
-            send_command_logged(
-                client,
-                &AtConfigureSlowClockWrite {
-                    mode: SlowClockMode::EnableSlowClockAuto,
-                },
-                "AtConfigureSlowClockWrite AUTO",
-            )
-            .await
-            .ok();
         }
 
         return;
@@ -778,8 +783,6 @@ mod tests {
         client.results.push_back(Ok(b"0,1")); // AT+CREG? Registered
         client.results.push_back(Ok(b"19,0")); // AT+CSQ
         client.results.push_back(Ok(b"0,0,\"PANNON GSM\"")); // AT+COPS?
-        client.results.push_back(Ok(b"0")); // AT+CSCLK? -> disabled, so enable AUTO
-        client.results.push_back(Ok(b"")); // AT+CSCLK=2
 
         let mut pico = crate::at::tests::PicoMock::default();
         init(&mut client, &mut pico).await;
@@ -811,9 +814,35 @@ mod tests {
                 "AT+CREG?\r",
                 "AT+CSQ\r",
                 "AT+COPS?\r",
-                "AT+CSCLK?\r",
-                "AT+CSCLK=2\r",
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_enable_auto_sleep() {
+        let mut client = crate::at::tests::ClientMock::default();
+        client.results.push_back(Ok(b"0")); // AT+CSCLK? -> disabled
+        client.results.push_back(Ok(b"")); // AT+CSCLK=2
+        enable_auto_sleep(&mut client).await;
+        assert_eq!(
+            client
+                .sent_commands
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<std::vec::Vec<_>>(),
+            std::vec!["AT+CSCLK?\r", "AT+CSCLK=2\r"]
+        );
+
+        let mut client = crate::at::tests::ClientMock::default();
+        client.results.push_back(Ok(b"2")); // AT+CSCLK? -> already auto
+        enable_auto_sleep(&mut client).await;
+        assert_eq!(
+            client
+                .sent_commands
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<std::vec::Vec<_>>(),
+            std::vec!["AT+CSCLK?\r"]
         );
     }
 
@@ -838,7 +867,6 @@ mod tests {
         client.results.push_back(Ok(b"0,1")); // AT+CREG? Registered
         client.results.push_back(Ok(b"19,0")); // AT+CSQ
         client.results.push_back(Ok(b"0,0,\"PANNON GSM\"")); // AT+COPS?
-        client.results.push_back(Ok(b"2")); // AT+CSCLK? already auto
 
         let mut pico = crate::at::tests::PicoMock::default();
         init(&mut client, &mut pico).await;
@@ -867,7 +895,6 @@ mod tests {
         client.results.push_back(Ok(b"0,5")); // AT+CREG? RegisteredRoaming
         client.results.push_back(Ok(b"25,0")); // AT+CSQ
         client.results.push_back(Ok(b"0,0,\"PANNON GSM\"")); // AT+COPS?
-        client.results.push_back(Ok(b"2")); // AT+CSCLK? already auto
 
         let mut pico = crate::at::tests::PicoMock::default();
         init(&mut client, &mut pico).await;
@@ -876,7 +903,6 @@ mod tests {
         assert_eq!(0, pico.power_off_calls);
         assert!(client.sent_commands.iter().any(|c| c == "AT+CFUN=1,1\r"));
         assert!(!client.sent_commands.iter().any(|c| c == "AT+CLTS=1\r"));
-        assert!(!client.sent_commands.iter().any(|c| c == "AT+CSCLK=2\r"));
     }
 
     #[tokio::test]
