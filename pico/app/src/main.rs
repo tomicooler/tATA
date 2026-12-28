@@ -242,10 +242,13 @@ async fn main(spawner: Spawner) {
     let sub = URC_CHANNEL.subscribe().unwrap();
     spawner.spawn(urc_filter_task(sub, URC_EVENTS.sender()).unwrap());
 
-    // Sweep any SMS messages received while powered off or during boot/init.
-    service
-        .process_unread_sms(&mut client, &mut pico, &mut store)
-        .await;
+    // Sweep any SMS messages received while powered off or during boot/init, unless
+    // powercall is actively dialing (the 30 s initial alarm sweeps them once idle).
+    if service.active_call_deadline_ms().is_none() {
+        service
+            .process_unread_sms(&mut client, &mut pico, &mut store)
+            .await;
+    }
 
     pico.clock.schedule_initial_alarm();
     // Discard any VBUS / UART-glitch signals seen during `service.init` and the initial sweep.
@@ -314,6 +317,41 @@ async fn main(spawner: Spawner) {
                     dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second, p26_raw, temp_c
                 );
                 match u {
+                    urc::Urc::Ring => {
+                        // `+CLIP` normally arrives ~10 ms after `RING`. Wait briefly for it;
+                        // if a GSM RF framing error mangled `+CLIP`, fall back to `AT+CLCC`
+                        // to fetch the incoming caller number directly from the modem.
+                        match with_timeout(Duration::from_millis(200), URC_EVENTS.receive()).await {
+                            Ok(urc::Urc::ClipUrc(v)) => {
+                                service
+                                    .handle_incoming_call(&mut client, &mut pico, &v.number)
+                                    .await;
+                            }
+                            Ok(
+                                urc::Urc::NoCarrier
+                                | urc::Urc::Busy
+                                | urc::Urc::NoAnswer
+                                | urc::Urc::NoDialtone,
+                            ) => {
+                                service.handle_call_ended();
+                            }
+                            Ok(urc::Urc::NewMessageIndicationUrc(v)) => {
+                                service
+                                    .handle_ring_without_clip(&mut client, &mut pico)
+                                    .await;
+                                service
+                                    .handle_sms(&mut client, &mut pico, &mut store, v.index as u32)
+                                    .await;
+                            }
+                            _ => {
+                                service
+                                    .handle_ring_without_clip(&mut client, &mut pico)
+                                    .await;
+                            }
+                        }
+                        // Discard any framing-error SMS scan signal caused by this ring's `+CLIP`.
+                        SMS_SCAN_NEEDED.reset();
+                    }
                     urc::Urc::ClipUrc(v) => {
                         service
                             .handle_incoming_call(&mut client, &mut pico, &v.number)
@@ -727,7 +765,7 @@ async fn usb_power_task(
 
         enter_battery_clocks();
         usb_clocks_on = false;
-        info!("USB VBUS disconnected, entered 12 MHz battery clock mode");
+        info!("USB VBUS disconnected, USB controller gated");
     }
 }
 
@@ -755,7 +793,8 @@ async fn urc_filter_task(
     loop {
         match sub.next_message().await {
             pubsub::WaitResult::Message(u) => match u {
-                urc::Urc::ClipUrc(_)
+                urc::Urc::Ring
+                | urc::Urc::ClipUrc(_)
                 | urc::Urc::NewMessageIndicationUrc(_)
                 | urc::Urc::NoCarrier
                 | urc::Urc::Busy
