@@ -39,8 +39,8 @@ struct RttChannel {
 impl RttChannel {
     /// Writes bytes to the RTT up-channel without ever spin-blocking inside `defmt`'s global
     /// critical section (blocking would lock out `UART0_IRQ` and overflow the 32-byte PL011 RX
-    /// FIFO at 115200 baud). When a debugger is attached, bytes exceeding the 4 KiB ring's free
-    /// space are trimmed cleanly rather than overwriting unread host data.
+    /// FIFO). When a debugger is attached, bytes exceeding the 4 KiB ring's free space are
+    /// trimmed cleanly rather than overwriting unread host data.
     fn write_all(&self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;

@@ -48,9 +48,9 @@ use embassy_sync::pubsub;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use embedded_alloc::LlffHeap as Heap;
-use embedded_io_async::Write as AsyncWrite;
+use embedded_io_async::{Read as AsyncRead, Write as AsyncWrite};
 use panic_probe as _;
-use pico_lib::network::AtWake;
+use pico_lib::network::{AtWake, FIXED_BAUD_RATE};
 use pico_lib::service::{Configuration, DeviceStatus, Service};
 use pico_lib::store::{
     KEY_CONFIG, KEY_STATUS, MAX_RECORD_SIZE, Store, decode_config, decode_status, encode_config,
@@ -158,19 +158,22 @@ async fn main(spawner: Spawner) {
     static INGRESS_BUF: StaticCell<[u8; INGRESS_BUF_SIZE]> = StaticCell::new();
     static TX_BUF: StaticCell<[u8; 1024]> = StaticCell::new();
     static RX_BUF: StaticCell<[u8; 1024]> = StaticCell::new();
-    let uart = BufferedUart::new(
+    let mut uart_cfg = uart::Config::default();
+    uart_cfg.baudrate = FIXED_BAUD_RATE;
+    let mut uart = BufferedUart::new(
         uart,
         tx_pin,
         rx_pin,
         Irqs,
         TX_BUF.init([0; 1024]),
         RX_BUF.init([0; 1024]),
-        uart::Config::default(),
+        uart_cfg,
     );
-    // Keep UART0_IRQ at highest priority so 115200-baud bursts (e.g. NITZ URCs, +CMGR, +CENG)
+    // Keep UART0_IRQ at highest priority so UART bursts (e.g. NITZ URCs, +CMGR, +CENG)
     // always preempt USB / GPIO / DMA interrupts before the 32-byte PL011 RX FIFO can overflow.
     embassy_rp::interrupt::UART0_IRQ.set_priority(Priority::P0);
     embassy_rp::interrupt::USBCTRL_IRQ.set_priority(Priority::P2);
+    ensure_modem_baud(&mut uart, &mut pico).await;
     let (writer, reader) = uart.split();
     let writer = ReliableUartTx(writer);
     let reader = MonitoringUartRx(reader);
@@ -393,6 +396,110 @@ impl embedded_io_async::Read for MonitoringUartRx {
     }
 }
 
+const LEGACY_BAUD_RATE: u32 = 115_200;
+
+async fn uart_write_reliable(uart: &mut BufferedUart, data: &[u8]) {
+    let mut written = 0;
+    while written < data.len() {
+        match with_timeout(Duration::from_millis(10), uart.write(&data[written..])).await {
+            Ok(Ok(n)) => written += n,
+            Ok(Err(_)) => break,
+            Err(_) => cortex_m::peripheral::NVIC::pend(embassy_rp::pac::Interrupt::UART0_IRQ),
+        }
+    }
+    let _ = with_timeout(Duration::from_millis(20), uart.flush()).await;
+}
+
+async fn uart_drain_rx(uart: &mut BufferedUart) {
+    let mut scratch = [0u8; 64];
+    while let Ok(Ok(n)) = with_timeout(Duration::from_millis(5), uart.read(&mut scratch)).await {
+        if n == 0 {
+            break;
+        }
+    }
+}
+
+/// Sends a wake pulse (`\x1bAT\r`), waits 150 ms for SIM868 `AT+CSCLK=2` wakeup, then sends
+/// `AT\r` and returns `true` if `OK` is observed within 300 ms at the current UART baud rate.
+async fn probe_at_ok(uart: &mut BufferedUart) -> bool {
+    uart_drain_rx(uart).await;
+    uart_write_reliable(uart, b"\x1bAT\r").await;
+    Timer::after(Duration::from_millis(150)).await;
+    uart_drain_rx(uart).await;
+    uart_write_reliable(uart, b"AT\r").await;
+
+    let mut resp = [0u8; 64];
+    let mut len = 0usize;
+    let deadline = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < deadline && len < resp.len() {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        match with_timeout(rem, uart.read(&mut resp[len..])).await {
+            Ok(Ok(n)) if n > 0 => {
+                len += n;
+                if resp[..len].windows(2).any(|w| w == b"OK") {
+                    return true;
+                }
+            }
+            Ok(Err(_)) => continue,
+            _ => break,
+        }
+    }
+    false
+}
+
+/// One-time seamless migration for SIM868 modules whose NVRAM still has `AT+IPR=115200` saved
+/// from older firmware. If the modem already answers at `FIXED_BAUD_RATE` (38400, or factory
+/// autobaud `AT+IPR=0`), this finishes in ~160 ms. Otherwise it checks `115200` (powering on
+/// once if needed), disables `AT+CSCLK`, switches to `38400`, and persists with `AT&W`.
+async fn ensure_modem_baud(uart: &mut BufferedUart, pico: &mut Pico<'_>) {
+    uart.set_baudrate(FIXED_BAUD_RATE);
+    if probe_at_ok(uart).await {
+        uart_drain_rx(uart).await;
+        return;
+    }
+
+    for attempt in 0..2 {
+        uart.set_baudrate(LEGACY_BAUD_RATE);
+        if probe_at_ok(uart).await {
+            info!(
+                "SIM868 responded at legacy {} baud; migrating to {} baud",
+                LEGACY_BAUD_RATE, FIXED_BAUD_RATE
+            );
+            // Disable slow-clock sleep before AT&W so AT+CSCLK=2 is not saved into NVRAM.
+            uart_write_reliable(uart, b"AT+CSCLK=0\r").await;
+            Timer::after(Duration::from_millis(100)).await;
+            uart_drain_rx(uart).await;
+
+            // SIM800/SIM868 switches UART baud immediately after issuing OK for AT+IPR.
+            uart_write_reliable(uart, b"AT+IPR=38400\r").await;
+            Timer::after(Duration::from_millis(100)).await;
+            uart_drain_rx(uart).await;
+
+            uart.set_baudrate(FIXED_BAUD_RATE);
+            if probe_at_ok(uart).await {
+                uart_write_reliable(uart, b"AT&W\r").await;
+                Timer::after(Duration::from_millis(150)).await;
+                uart_drain_rx(uart).await;
+                info!("SIM868 migrated and saved at {} baud", FIXED_BAUD_RATE);
+            }
+            return;
+        }
+
+        if attempt == 0 {
+            info!("SIM868 unresponsive during baud check, toggling power");
+            pico.power_on().await;
+            uart.set_baudrate(FIXED_BAUD_RATE);
+            if probe_at_ok(uart).await {
+                uart_drain_rx(uart).await;
+                return;
+            }
+        }
+    }
+
+    uart.set_baudrate(FIXED_BAUD_RATE);
+    uart_drain_rx(uart).await;
+}
+
 /// Workaround for `embassy-rp` 0.10 `BufferedUart` TX wrap-around stall:
 /// when the contiguous tail slice before ring wrap is < 16 bytes (RP2040/RP2350 PL011 TX FIFO
 /// half-full interrupt threshold), TXRIS never re-triggers until `UART0_IRQ` is pended again.
@@ -522,7 +629,7 @@ impl<W: AsyncWrite, const INGRESS_BUF_SIZE: usize> AtatClient
 /// Configures RP2040 / RP2350 without `PLL_SYS` and with `clk_ref`, `clk_peri`, `clk_adc`, and
 /// `clk_rtc` (RP2040) all sourced directly from the 12 MHz `XOSC` crystal.
 ///
-/// This keeps UART0 (115200 baud, 0.08% error), `embassy-time` (1 MHz tick), watchdog, ADC, and
+/// This keeps UART0 (38400 baud, exact 0.000% divisor error), `embassy-time` (1 MHz tick), watchdog, ADC, and
 /// RTC / AonTimer completely invariant while `PLL_USB` and `clk_sys` (48 MHz <-> 12 MHz) toggle
 /// dynamically based on USB VBUS presence.
 fn low_power_clock_config() -> RpConfig {
