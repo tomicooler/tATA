@@ -370,14 +370,31 @@ pub struct AtSelectTECharsetWrite {
 }
 
 const SMS_INIT_RETRIES: u8 = 3;
+const CHARSET_RETRIES: u8 = 3;
+
+async fn set_te_charset<T: atat::asynch::AtatClient>(
+    client: &mut T,
+    chset: &str,
+    context: &str,
+) -> Result<(), atat::Error> {
+    send_command_logged_retry(
+        client,
+        &AtSelectTECharsetWrite {
+            chset: String::try_from(chset).unwrap(),
+        },
+        context,
+        CHARSET_RETRIES,
+    )
+    .await
+    .map(|_| ())
+}
 
 pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
     client: &mut T,
     _pico: &mut U,
 ) {
-    // PDU mode might make more sense, currently UCS2 + Text mod is assumed.
-    // http://rfc.nop.hu/sms/default.htm
-    // https://en.wikipedia.org/wiki/GSM_03.40
+    // Text mode with IRA as default charset; read_sms / prune_old_sms explicitly switch to
+    // UCS2 before AT+CMGR, and send_sms / AT+CMGL explicitly select IRA.
     send_command_logged_retry(
         client,
         &AtSelectSMSMessageFormatWrite {
@@ -405,16 +422,9 @@ pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
     .await
     .ok();
 
-    send_command_logged_retry(
-        client,
-        &AtSelectTECharsetWrite {
-            chset: String::try_from("UCS2").unwrap(),
-        },
-        "AtSelectTECharsetWrite",
-        SMS_INIT_RETRIES,
-    )
-    .await
-    .ok();
+    set_te_charset(client, "IRA", "AtSelectTECharsetWrite IRA")
+        .await
+        .ok();
 
     // Use combined SIM + phone storage ("MT") so AT+CPMS?, AT+CMGR, and AT+CMGD
     // account for both SM and ME slots instead of leaving ME overflow unpruned.
@@ -453,18 +463,11 @@ pub async fn send_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
     number: &String<30>,
     message: &String<160>,
 ) {
-    // Outgoing SMS are pure ASCII/GSM-7. Temporarily switch TE charset to IRA so SIM868
-    // accepts up to 160 chars (161 B on UART) instead of UCS2's 70-char / 4x-expanded limit,
-    // then unconditionally restore UCS2 so incoming AT+CMGR reading stays unchanged.
-    if send_command_logged(
-        client,
-        &AtSelectTECharsetWrite {
-            chset: String::try_from("IRA").unwrap(),
-        },
-        "AtSelectTECharsetWrite IRA",
-    )
-    .await
-    .is_err()
+    // Outgoing SMS are pure ASCII/GSM-7. Explicitly select IRA so SIM868 accepts up to
+    // 160 chars (161 B on UART) regardless of whatever charset a previous read used.
+    if set_te_charset(client, "IRA", "AtSelectTECharsetWrite IRA")
+        .await
+        .is_err()
     {
         return;
     }
@@ -489,16 +492,6 @@ pub async fn send_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
         .await
         .ok();
     }
-
-    send_command_logged(
-        client,
-        &AtSelectTECharsetWrite {
-            chset: String::try_from("UCS2").unwrap(),
-        },
-        "AtSelectTECharsetWrite UCS2",
-    )
-    .await
-    .ok();
 }
 
 const READ_SMS_RETRIES: u8 = 3;
@@ -522,14 +515,23 @@ fn parse_sms_response(v: SMSMessageResponse) -> Result<Sms, &'static str> {
 }
 
 /// Reads an SMS for processing without losing it to a transient UART framing/overrun error:
-/// 1. Reads with `AT+CMGR=<index>,1` (`NotChangeStatusOfSMSRecord`) with up to 3 attempts so
+/// 1. Explicitly selects `UCS2` charset (with retries) so `AT+CMGR` always returns UTF-16 hex
+///    even if a prior command left the modem in `IRA`.
+/// 2. Reads with `AT+CMGR=<index>,1` (`NotChangeStatusOfSMSRecord`) with up to 3 attempts so
 ///    a glitched response never flips the slot to `REC READ` before we decode it.
-/// 2. Once decoded, if its status was `REC UNREAD`, marks it as read via `AT+CMGR=<index>`.
+/// 3. Once decoded, if its status was `REC UNREAD`, marks it as read via `AT+CMGR=<index>`.
 pub async fn read_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
     client: &mut T,
     _pico: &mut U,
     index: u32,
 ) -> Result<Sms, &'static str> {
+    if set_te_charset(client, "UCS2", "AtSelectTECharsetWrite UCS2")
+        .await
+        .is_err()
+    {
+        return Err("could not set UCS2 charset");
+    }
+
     let sms = match send_command_logged_retry(
         client,
         &AtReadSMSMessagesWrite {
@@ -594,27 +596,18 @@ pub async fn delete_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
 
 const MAX_SMS_SCAN_SLOTS: u32 = 200;
 
-/// Lists the storage indices of all `REC UNREAD` SMS messages without changing their read
-/// status. Uses `AT+CMGL="REC UNREAD",1` (temporarily in `IRA` charset so `"REC UNREAD"` is
-/// plain ASCII and replies stay compact), unconditionally restores `UCS2`, and falls back to
-/// per-slot `AT+CMGR=<idx>,1` scanning if `AT+CMGL` fails (e.g. response buffer overflow).
+/// Lists the storage indices of all `REC UNREAD` SMS messages in chronological order without
+/// changing their read status. Explicitly selects `IRA` for compact `AT+CMGL="REC UNREAD",1`,
+/// and if `AT+CMGL` fails (e.g. buffer overflow), explicitly selects `UCS2` before falling
+/// back to per-slot `AT+CMGR=<idx>,1` scanning.
 pub async fn list_unread_sms_indices<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
     client: &mut T,
     pico: &mut U,
 ) -> atat::heapless::Vec<u32, MAX_UNREAD_SMS_LIST> {
-    let mut cmgl_indices = None;
-
-    if send_command_logged(
-        client,
-        &AtSelectTECharsetWrite {
-            chset: String::try_from("IRA").unwrap(),
-        },
-        "AtSelectTECharsetWrite IRA",
-    )
-    .await
-    .is_ok()
-    {
-        if let Ok(resp) = send_command_logged(
+    if set_te_charset(client, "IRA", "AtSelectTECharsetWrite IRA")
+        .await
+        .is_ok()
+        && let Ok(resp) = send_command_logged(
             client,
             &AtListSmsMessagesWrite {
                 stat: String::try_from("REC UNREAD").unwrap(),
@@ -623,26 +616,18 @@ pub async fn list_unread_sms_indices<T: atat::asynch::AtatClient, U: crate::at::
             "AtListSmsMessagesWrite",
         )
         .await
-        {
-            cmgl_indices = Some(resp.indices);
-        }
+    {
+        return resp.indices;
+    }
 
-        send_command_logged(
-            client,
-            &AtSelectTECharsetWrite {
-                chset: String::try_from("UCS2").unwrap(),
-            },
-            "AtSelectTECharsetWrite UCS2",
-        )
+    // Fallback: explicitly select UCS2 before scanning occupied slots one-by-one.
+    if set_te_charset(client, "UCS2", "AtSelectTECharsetWrite UCS2")
         .await
-        .ok();
+        .is_err()
+    {
+        return atat::heapless::Vec::new();
     }
 
-    if let Some(indices) = cmgl_indices {
-        return indices;
-    }
-
-    // Fallback: scan occupied slots one-by-one in UCS2 mode without marking them read.
     let mut entries: atat::heapless::Vec<(i64, u32), MAX_UNREAD_SMS_LIST> =
         atat::heapless::Vec::new();
     let Ok(storage) = send_command_logged(
@@ -711,6 +696,14 @@ pub async fn prune_old_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
     };
 
     if storage.used1 <= effective_keep {
+        return 0;
+    }
+
+    // Explicitly select UCS2 before reading slots via AT+CMGR.
+    if set_te_charset(client, "UCS2", "AtSelectTECharsetWrite UCS2")
+        .await
+        .is_err()
+    {
         return 0;
     }
 
@@ -923,7 +916,7 @@ mod tests {
         assert_eq!(5, client.sent_commands.len());
         assert_eq!("AT+CMGF=1\r", client.sent_commands.get(0).unwrap());
         assert_eq!("AT+CSMP=17,167,0,0\r", client.sent_commands.get(1).unwrap());
-        assert_eq!("AT+CSCS=\"UCS2\"\r", client.sent_commands.get(2).unwrap());
+        assert_eq!("AT+CSCS=\"IRA\"\r", client.sent_commands.get(2).unwrap());
         assert_eq!(
             "AT+CPMS=\"MT\",\"MT\",\"MT\"\r",
             client.sent_commands.get(3).unwrap()
@@ -937,7 +930,7 @@ mod tests {
         client.results.push_back(Ok(b"")); // AT+CMGF=1
         client.results.push_back(Err(atat::InternalError::Timeout)); // AT+CSMP attempt 1
         client.results.push_back(Ok(b"")); // AT+CSMP attempt 2
-        client.results.push_back(Ok(b"")); // AT+CSCS="UCS2"
+        client.results.push_back(Ok(b"")); // AT+CSCS="IRA"
         client.results.push_back(Ok(b"+CPMS: 0,70,0,70,0,70\r\n")); // AT+CPMS="MT"...
         client.results.push_back(Ok(b"")); // AT+CNMI
 
@@ -954,7 +947,6 @@ mod tests {
         client.results.push_back(Ok(b""));
         client.results.push_back(Ok(b""));
         client.results.push_back(Ok("+CMGS: 1".as_bytes()));
-        client.results.push_back(Ok(b""));
 
         let mut pico = crate::at::tests::PicoMock::default();
         send_sms(
@@ -964,7 +956,7 @@ mod tests {
             &String::try_from("this is the text message").unwrap(),
         )
         .await;
-        assert_eq!(4, client.sent_commands.len());
+        assert_eq!(3, client.sent_commands.len());
         assert_eq!("AT+CSCS=\"IRA\"\r", client.sent_commands.get(0).unwrap());
         assert_eq!(
             "AT+CMGS=\"+36301234567\"\r",
@@ -974,15 +966,13 @@ mod tests {
             "this is the text message\x1a",
             client.sent_commands.get(2).unwrap()
         );
-        assert_eq!("AT+CSCS=\"UCS2\"\r", client.sent_commands.get(3).unwrap());
     }
 
     #[tokio::test]
-    async fn test_send_sms_aborts_data_and_restores_ucs2_when_cmgs_prompt_fails() {
+    async fn test_send_sms_aborts_data_when_cmgs_prompt_fails() {
         let mut client = crate::at::tests::ClientMock::default();
         client.results.push_back(Ok(b"")); // AT+CSCS="IRA"
         client.results.push_back(Err(atat::InternalError::Timeout)); // AT+CMGS fails
-        client.results.push_back(Ok(b"")); // AT+CSCS="UCS2" restored
         let mut pico = crate::at::tests::PicoMock::default();
 
         send_sms(
@@ -992,33 +982,37 @@ mod tests {
             &String::<160>::try_from("$tATA/location/12345").unwrap(),
         )
         .await;
-        assert_eq!(3, client.sent_commands.len());
+        assert_eq!(2, client.sent_commands.len());
         assert_eq!("AT+CSCS=\"IRA\"\r", client.sent_commands[0]);
         assert!(client.sent_commands[1].starts_with("AT+CMGS="));
-        assert_eq!("AT+CSCS=\"UCS2\"\r", client.sent_commands[2]);
     }
 
     #[tokio::test]
     async fn test_read_sms() {
         let mut client = crate::at::tests::ClientMock::default();
 
-        // winter time UTC+1 (CET), already read -> no mark-read call
+        // winter time UTC+1 (CET), already read -> sets UCS2, reads mode 1, no mark-read call
+        client.results.push_back(Ok(b"")); // AT+CSCS="UCS2"
         client.results.push_back(Ok("+CMGR: \"REC READ\",\"002B00330036003300300031003200330034003500360037\",\"\",\"26/01/10,17:25:32+04\"\r\n00240074004100540041002F006C006F0063006100740069006F006E002F00310032003300340035".as_bytes()));
 
-        // summer time UTC+2 (CEST), unread -> reads with mode 1 then marks read with mode 0
+        // summer time UTC+2 (CEST), unread -> sets UCS2, reads mode 1 then marks read with mode 0
         let unread_raw = "+CMGR: \"REC UNREAD\",\"002B00330036003300300031003200330034003500360037\",\"\",\"23/08/06,15:42:16+08\"\r\n00240074004100540041002F006C006F0063006100740069006F006E002F00310032003300340035".as_bytes();
+        client.results.push_back(Ok(b"")); // AT+CSCS="UCS2"
         client.results.push_back(Ok(unread_raw));
         client.results.push_back(Ok(unread_raw)); // mark-read AT+CMGR=12
 
         // error across all 3 retry attempts
+        client.results.push_back(Ok(b"")); // AT+CSCS="UCS2"
         client.results.push_back(Err(atat::InternalError::Timeout));
         client.results.push_back(Err(atat::InternalError::Timeout));
         client.results.push_back(Err(atat::InternalError::Timeout));
 
         // wrong date
+        client.results.push_back(Ok(b"")); // AT+CSCS="UCS2"
         client.results.push_back(Ok("+CMGR: \"STO UNSENT\",\"002B00330036003300300031003200330034003500360037\",\"\",\"23/08/abc:16+08\"\r\n00240074004100540041002F006C006F0063006100740069006F006E002F00310032003300340035".as_bytes()));
 
         // wrong date
+        client.results.push_back(Ok(b"")); // AT+CSCS="UCS2"
         client.results.push_back(Ok("+CMGR: \"STO UNSENT\",\"002B00330036003300300031003200330034003500360037\",\"\",\"23/08/06,xx:42:16+08\"\r\n00240074004100540041002F006C006F0063006100740069006F006E002F00310032003300340035".as_bytes()));
 
         let mut pico = crate::at::tests::PicoMock::default();
@@ -1032,7 +1026,8 @@ mod tests {
             },
             sms
         );
-        assert_eq!("AT+CMGR=5,1\r", client.sent_commands[0]);
+        assert_eq!("AT+CSCS=\"UCS2\"\r", client.sent_commands[0]);
+        assert_eq!("AT+CMGR=5,1\r", client.sent_commands[1]);
 
         let sms = read_sms(&mut client, &mut pico, 12).await.unwrap();
         assert_eq!(
@@ -1044,13 +1039,15 @@ mod tests {
             },
             sms
         );
-        assert_eq!("AT+CMGR=12,1\r", client.sent_commands[1]);
-        assert_eq!("AT+CMGR=12\r", client.sent_commands[2]);
+        assert_eq!("AT+CSCS=\"UCS2\"\r", client.sent_commands[2]);
+        assert_eq!("AT+CMGR=12,1\r", client.sent_commands[3]);
+        assert_eq!("AT+CMGR=12\r", client.sent_commands[4]);
 
         assert!(read_sms(&mut client, &mut pico, 20).await.is_err());
-        assert_eq!("AT+CMGR=20,1\r", client.sent_commands[3]);
-        assert_eq!("AT+CMGR=20,1\r", client.sent_commands[4]);
-        assert_eq!("AT+CMGR=20,1\r", client.sent_commands[5]);
+        assert_eq!("AT+CSCS=\"UCS2\"\r", client.sent_commands[5]);
+        assert_eq!("AT+CMGR=20,1\r", client.sent_commands[6]);
+        assert_eq!("AT+CMGR=20,1\r", client.sent_commands[7]);
+        assert_eq!("AT+CMGR=20,1\r", client.sent_commands[8]);
 
         let sms = read_sms(&mut client, &mut pico, 3).await.unwrap();
         assert_eq!(
@@ -1062,7 +1059,7 @@ mod tests {
             },
             sms
         );
-        assert_eq!("AT+CMGR=3,1\r", client.sent_commands[6]);
+        assert_eq!("AT+CMGR=3,1\r", client.sent_commands[10]);
 
         let sms = read_sms(&mut client, &mut pico, 9).await.unwrap();
         assert_eq!(
@@ -1074,13 +1071,14 @@ mod tests {
             },
             sms
         );
-        assert_eq!("AT+CMGR=9,1\r", client.sent_commands[7]);
+        assert_eq!("AT+CMGR=9,1\r", client.sent_commands[12]);
     }
 
     #[tokio::test]
     async fn test_read_sms_retries_on_transient_timeout_then_marks_read() {
         let mut client = crate::at::tests::ClientMock::default();
         let unread_raw = "+CMGR: \"REC UNREAD\",\"002B00330036003300300031003200330034003500360037\",\"\",\"26/12/28,15:59:38+04\"\r\n00240074004100540041002F006C006F0063006100740069006F006E002F00310032003300340035".as_bytes();
+        client.results.push_back(Ok(b"")); // AT+CSCS="UCS2"
         // Attempt 1 times out (e.g. UART framing/overrun glitch); attempt 2 succeeds.
         client.results.push_back(Err(atat::InternalError::Timeout));
         client.results.push_back(Ok(unread_raw));
@@ -1097,7 +1095,12 @@ mod tests {
                 .iter()
                 .map(|s| s.as_str())
                 .collect::<alloc::vec::Vec<_>>(),
-            alloc::vec!["AT+CMGR=21,1\r", "AT+CMGR=21,1\r", "AT+CMGR=21\r"]
+            alloc::vec![
+                "AT+CSCS=\"UCS2\"\r",
+                "AT+CMGR=21,1\r",
+                "AT+CMGR=21,1\r",
+                "AT+CMGR=21\r"
+            ]
         );
     }
 
@@ -1160,6 +1163,7 @@ mod tests {
         client
             .results
             .push_back(Ok(b"+CPMS: \"SM\",4,20,\"SM\",4,20,\"SM\",4,20\r\n"));
+        client.results.push_back(Ok(b"")); // AT+CSCS="UCS2"
         // Slot 1: 2026-01-03 (newest)
         client.results.push_back(Ok(
             b"+CMGR: \"REC READ\",\"002B0031\",\"\",\"26/01/03,10:00:00+00\"\r\n0061\r\n",
@@ -1192,6 +1196,7 @@ mod tests {
                 .collect::<alloc::vec::Vec<_>>(),
             alloc::vec![
                 "AT+CPMS?\r",
+                "AT+CSCS=\"UCS2\"\r",
                 "AT+CMGR=1,1\r",
                 "AT+CMGR=2,1\r",
                 "AT+CMGR=3,1\r",
@@ -1211,6 +1216,7 @@ mod tests {
         client
             .results
             .push_back(Ok(b"+CPMS: \"SM_P\",3,3,\"SM_P\",3,3,\"SM_P\",3,3\r\n"));
+        client.results.push_back(Ok(b"")); // AT+CSCS="UCS2"
         client.results.push_back(Ok(
             b"+CMGR: \"REC READ\",\"002B0031\",\"\",\"26/01/02,10:00:00+00\"\r\n0061\r\n",
         ));
@@ -1252,13 +1258,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_list_unread_sms_indices_via_cmgl_restores_ucs2() {
+    async fn test_list_unread_sms_indices_via_cmgl() {
         let mut client = crate::at::tests::ClientMock::default();
         client.results.push_back(Ok(b"")); // AT+CSCS="IRA"
         client.results.push_back(Ok(
             b"+CMGL: 5,\"REC UNREAD\",\"+36301234567\",\"\",\"26/12/28,15:58:40+04\"\r\n$Tata/a\r\n+CMGL: 21,\"REC UNREAD\",\"+36301234567\",\"\",\"26/12/28,15:59:41+04\"\r\n$Tata/b\r\n",
         ));
-        client.results.push_back(Ok(b"")); // AT+CSCS="UCS2"
         let mut pico = crate::at::tests::PicoMock::default();
 
         let indices = list_unread_sms_indices(&mut client, &mut pico).await;
@@ -1269,20 +1274,19 @@ mod tests {
                 .iter()
                 .map(|s| s.as_str())
                 .collect::<alloc::vec::Vec<_>>(),
-            alloc::vec![
-                "AT+CSCS=\"IRA\"\r",
-                "AT+CMGL=\"REC UNREAD\",1\r",
-                "AT+CSCS=\"UCS2\"\r",
-            ]
+            alloc::vec!["AT+CSCS=\"IRA\"\r", "AT+CMGL=\"REC UNREAD\",1\r",]
         );
     }
 
     #[tokio::test]
-    async fn test_list_unread_sms_indices_falls_back_to_slot_scan_on_cmgl_error() {
+    async fn test_list_unread_sms_indices_falls_back_to_ucs2_slot_scan_even_if_ira_times_out() {
         let mut client = crate::at::tests::ClientMock::default();
-        client.results.push_back(Ok(b"")); // AT+CSCS="IRA"
-        client.results.push_back(Err(atat::InternalError::Error)); // AT+CMGL fails
-        client.results.push_back(Ok(b"")); // AT+CSCS="UCS2" restored!
+        // AT+CSCS="IRA" times out on all 3 attempts (e.g. modem switched to IRA while OK was lost)
+        client.results.push_back(Err(atat::InternalError::Timeout));
+        client.results.push_back(Err(atat::InternalError::Timeout));
+        client.results.push_back(Err(atat::InternalError::Timeout));
+        // Fallback MUST explicitly set UCS2 before AT+CPMS? / AT+CMGR!
+        client.results.push_back(Ok(b"")); // AT+CSCS="UCS2"
         // Fallback: AT+CPMS? says 2 used out of 4 slots
         client
             .results
@@ -1309,7 +1313,8 @@ mod tests {
                 .collect::<alloc::vec::Vec<_>>(),
             alloc::vec![
                 "AT+CSCS=\"IRA\"\r",
-                "AT+CMGL=\"REC UNREAD\",1\r",
+                "AT+CSCS=\"IRA\"\r",
+                "AT+CSCS=\"IRA\"\r",
                 "AT+CSCS=\"UCS2\"\r",
                 "AT+CPMS?\r",
                 "AT+CMGR=1,1\r",

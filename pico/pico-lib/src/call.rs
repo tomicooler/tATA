@@ -7,7 +7,7 @@ use defmt::Format;
 use defmt::info;
 
 use crate::at::NoResponse;
-use crate::utils::{send_command_logged, send_command_logged_retry};
+use crate::utils::{AtatError, send_command_logged, send_command_logged_retry};
 
 // 6.2.19 AT+CHFA Swap the Audio Channels
 #[derive(Clone, Debug, Format, AtatCmd)]
@@ -101,6 +101,56 @@ pub enum ClipValidity {
     Valid = 0,
     Withheld = 1,
     NotAvailable = 2,
+}
+
+// 3.2.16 AT+CLCC List Current Calls of ME
+// NOTE: Do NOT register `+CLCC` as a URC in `urc.rs`; we only poll `AT+CLCC` on demand.
+#[derive(Clone, Debug, Format, AtatCmd)]
+#[at_cmd("+CLCC", CurrentCallsResponse, parse = parse_clcc_response, timeout_ms = 5000)]
+pub struct AtListCurrentCallsExecute;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CurrentCallsResponse {
+    /// Caller number of the first incoming/waiting MT call (`dir == 1`, `stat == 4 | 5`).
+    /// `Some("")` means an incoming call is ringing with a withheld/unavailable caller ID.
+    pub incoming_caller: Option<String<30>>,
+}
+
+impl atat::AtatResp for CurrentCallsResponse {}
+
+fn parse_clcc_line(line: &str) -> Option<String<30>> {
+    let body = line.trim().strip_prefix("+CLCC:")?.trim();
+    let mut parts = body.split(',');
+    let _idx: u8 = parts.next()?.trim().parse().ok()?;
+    let dir: u8 = parts.next()?.trim().parse().ok()?;
+    let stat: u8 = parts.next()?.trim().parse().ok()?;
+    let _mode: u8 = parts.next()?.trim().parse().ok()?;
+    let _mpty: u8 = parts.next()?.trim().parse().ok()?;
+
+    // dir == 1: Mobile Terminated (incoming); stat == 4: Incoming, 5: Waiting.
+    if dir != 1 || (stat != 4 && stat != 5) {
+        return None;
+    }
+
+    let number = parts
+        .next()
+        .map(|s| s.trim().trim_matches('"'))
+        .unwrap_or("");
+    Some(crate::utils::truncate_to_heapless(number))
+}
+
+fn parse_clcc_response(response: &[u8]) -> Result<CurrentCallsResponse, AtatError> {
+    let mut incoming_caller = None;
+    for raw_line in response.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if let Ok(line_str) = core::str::from_utf8(line)
+            && let Some(caller) = parse_clcc_line(line_str)
+        {
+            incoming_caller = Some(caller);
+            break;
+        }
+    }
+    Ok(CurrentCallsResponse { incoming_caller })
 }
 
 // 6.2.4 AT+CMIC Change the Microphone Gain Level
@@ -271,6 +321,23 @@ pub async fn hangup_incoming_call<T: atat::asynch::AtatClient, U: crate::at::Pic
     send_command_logged(client, &AtHangupIncomingCall, "AtHangupIncomingCall")
         .await
         .ok();
+}
+
+/// Queries `AT+CLCC` (with retries) to recover the caller phone number of an active incoming
+/// ring when the unsolicited `+CLIP` line was lost to a UART framing error.
+pub async fn get_incoming_caller_number<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
+    client: &mut T,
+    _pico: &mut U,
+) -> Option<String<30>> {
+    send_command_logged_retry(
+        client,
+        &AtListCurrentCallsExecute,
+        "AtListCurrentCallsExecute",
+        CALL_INIT_RETRIES,
+    )
+    .await
+    .ok()
+    .and_then(|resp| resp.incoming_caller)
 }
 
 #[cfg(test)]
@@ -445,5 +512,67 @@ mod tests {
         hangup_incoming_call(&mut client, &mut pico).await;
         assert_eq!(1, client.sent_commands.len());
         assert_eq!("ATH\r", client.sent_commands.get(0).unwrap());
+    }
+
+    cmd_serialization_tests! {
+        test_at_list_current_calls_execute: (AtListCurrentCallsExecute, "AT+CLCC\r"),
+    }
+
+    #[test]
+    fn test_parse_clcc_response() {
+        let cmd = AtListCurrentCallsExecute;
+        assert_eq!(cmd.parse(Ok(b"")).unwrap().incoming_caller, None);
+
+        // Incoming MT call (dir=1, stat=4)
+        assert_eq!(
+            cmd.parse(Ok(b"+CLCC: 1,1,4,0,0,\"+36302663507\",145,\"\"\r\n"))
+                .unwrap()
+                .incoming_caller,
+            Some(String::try_from("+36302663507").unwrap())
+        );
+
+        // Withheld incoming call (empty number / omitted fields)
+        assert_eq!(
+            cmd.parse(Ok(b"+CLCC: 1,1,4,0,0,\"\",128,\"\"\r\n"))
+                .unwrap()
+                .incoming_caller,
+            Some(String::new())
+        );
+        assert_eq!(
+            cmd.parse(Ok(b"+CLCC: 1,1,4,0,0\r\n"))
+                .unwrap()
+                .incoming_caller,
+            Some(String::new())
+        );
+
+        // Outgoing dialing call (dir=0, stat=2) or active call (stat=0) must be ignored
+        assert_eq!(
+            cmd.parse(Ok(b"+CLCC: 1,0,2,0,0,\"+36302663507\",145,\"\"\r\n"))
+                .unwrap()
+                .incoming_caller,
+            None
+        );
+        assert_eq!(
+            cmd.parse(Ok(b"+CLCC: 1,1,0,0,0,\"+36302663507\",145,\"\"\r\n"))
+                .unwrap()
+                .incoming_caller,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn test_get_incoming_caller_number_retries_on_timeout() {
+        let mut client = crate::at::tests::ClientMock::default();
+        client.results.push_back(Err(atat::InternalError::Timeout));
+        client
+            .results
+            .push_back(Ok(b"+CLCC: 1,1,4,0,0,\"+36302663507\",145,\"\"\r\n"));
+        let mut pico = crate::at::tests::PicoMock::default();
+
+        let caller = get_incoming_caller_number(&mut client, &mut pico).await;
+        assert_eq!(caller, Some(String::try_from("+36302663507").unwrap()));
+        assert_eq!(client.sent_commands.len(), 2);
+        assert_eq!(client.sent_commands[0], "AT+CLCC\r");
+        assert_eq!(client.sent_commands[1], "AT+CLCC\r");
     }
 }
