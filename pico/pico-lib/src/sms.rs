@@ -30,6 +30,32 @@ pub enum DeleteSmsFlag {
     All = 4,
 }
 
+// 4.2.9 AT+CPMS=<mem1>,<mem2>,<mem3> Preferred SMS Message Storage
+#[derive(Clone, Debug, Format, AtatCmd)]
+#[at_cmd("+CPMS", PreferredSmsStorageWriteResponse, timeout_ms = 5000)]
+pub struct AtPreferredSmsStorageWrite {
+    pub mem1: String<8>,
+    pub mem2: String<8>,
+    pub mem3: String<8>,
+}
+
+// +CPMS: <used1>,<total1>,<used2>,<total2>,<used3>,<total3>
+#[derive(Debug, Clone, AtatResp, PartialEq, Default)]
+pub struct PreferredSmsStorageWriteResponse {
+    #[at_arg(position = 0)]
+    pub used1: u32,
+    #[at_arg(position = 1)]
+    pub total1: u32,
+    #[at_arg(position = 2)]
+    pub used2: u32,
+    #[at_arg(position = 3)]
+    pub total2: u32,
+    #[at_arg(position = 4)]
+    pub used3: u32,
+    #[at_arg(position = 5)]
+    pub total3: u32,
+}
+
 // 4.2.9 AT+CPMS? Preferred SMS Message Storage
 #[derive(Clone, Debug, Format, AtatCmd)]
 #[at_cmd("+CPMS?", PreferredSmsStorageResponse, timeout_ms = 5000)]
@@ -316,6 +342,20 @@ pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
     .await
     .ok();
 
+    // Use combined SIM + phone storage ("MT") so AT+CPMS?, AT+CMGR, and AT+CMGD
+    // account for both SM and ME slots instead of leaving ME overflow unpruned.
+    send_command_logged(
+        client,
+        &AtPreferredSmsStorageWrite {
+            mem1: String::try_from("MT").unwrap(),
+            mem2: String::try_from("MT").unwrap(),
+            mem3: String::try_from("MT").unwrap(),
+        },
+        "AtPreferredSmsStorageWrite",
+    )
+    .await
+    .ok();
+
     send_command_logged(
         client,
         &AtNewSMSMessageIndicationsWrite {
@@ -464,7 +504,15 @@ pub async fn prune_old_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
         return 0;
     };
 
-    if storage.used1 <= keep_n {
+    // Always leave at least one free slot when capacity > 1 so storage cannot wedge at
+    // 100% full if keep_n >= total1 (e.g., default keep_n = 20 on a 20-slot SIM).
+    let effective_keep = if storage.total1 > 1 {
+        keep_n.min(storage.total1 - 1)
+    } else {
+        keep_n
+    };
+
+    if storage.used1 <= effective_keep {
         return 0;
     }
 
@@ -487,13 +535,13 @@ pub async fn prune_old_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
         }
     }
 
-    if entries.len() <= keep_n as usize {
+    if entries.len() <= effective_keep as usize {
         return 0;
     }
 
     // Oldest first; tie-break by lower slot index.
     entries.sort_unstable_by_key(|&(index, ts)| (ts, index));
-    let to_delete = entries.len() - keep_n as usize;
+    let to_delete = entries.len() - effective_keep as usize;
     let mut deleted = 0u32;
 
     for (index, _) in entries.into_iter().take(to_delete) {
@@ -568,6 +616,14 @@ mod tests {
         test_at_preferred_sms_storage_read: (
             AtPreferredSmsStorageRead,
             "AT+CPMS?\r",
+        ),
+        test_at_preferred_sms_storage_write: (
+            AtPreferredSmsStorageWrite {
+                mem1: String::try_from("MT").unwrap(),
+                mem2: String::try_from("MT").unwrap(),
+                mem3: String::try_from("MT").unwrap(),
+            },
+            "AT+CPMS=\"MT\",\"MT\",\"MT\"\r",
         ),
     }
 
@@ -657,15 +713,20 @@ mod tests {
         client.results.push_back(Ok("".as_bytes()));
         client.results.push_back(Ok("".as_bytes()));
         client.results.push_back(Ok("".as_bytes()));
+        client.results.push_back(Ok(b"+CPMS: 0,70,0,70,0,70\r\n"));
         client.results.push_back(Ok("".as_bytes()));
 
         let mut pico = crate::at::tests::PicoMock::default();
         init(&mut client, &mut pico).await;
-        assert_eq!(4, client.sent_commands.len());
+        assert_eq!(5, client.sent_commands.len());
         assert_eq!("AT+CMGF=1\r", client.sent_commands.get(0).unwrap());
         assert_eq!("AT+CSMP=17,167,0,0\r", client.sent_commands.get(1).unwrap());
         assert_eq!("AT+CSCS=\"UCS2\"\r", client.sent_commands.get(2).unwrap());
-        assert_eq!("AT+CNMI=2,1,0,0,0\r", client.sent_commands.get(3).unwrap());
+        assert_eq!(
+            "AT+CPMS=\"MT\",\"MT\",\"MT\"\r",
+            client.sent_commands.get(3).unwrap()
+        );
+        assert_eq!("AT+CNMI=2,1,0,0,0\r", client.sent_commands.get(4).unwrap());
     }
 
     #[tokio::test]
@@ -817,6 +878,25 @@ mod tests {
             cmd.parse(Ok(b"+CPMS: \"SM\",5,20,\"SM\",5,20,\"SM\",5,20\r\n"))
                 .unwrap()
         );
+
+        let write_cmd = AtPreferredSmsStorageWrite {
+            mem1: String::try_from("MT").unwrap(),
+            mem2: String::try_from("MT").unwrap(),
+            mem3: String::try_from("MT").unwrap(),
+        };
+        assert_eq!(
+            PreferredSmsStorageWriteResponse {
+                used1: 25,
+                total1: 70,
+                used2: 25,
+                total2: 70,
+                used3: 25,
+                total3: 70,
+            },
+            write_cmd
+                .parse(Ok(b"+CPMS: 25,70,25,70,25,70\r\n"))
+                .unwrap()
+        );
     }
 
     #[tokio::test]
@@ -880,5 +960,29 @@ mod tests {
                 "AT+CMGD=5,0\r",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn test_prune_old_sms_clamps_keep_below_full_capacity() {
+        let mut client = crate::at::tests::ClientMock::default();
+        // Storage is completely full (3/3) and keep_n == 3 (>= total1).
+        // Must still prune 1 oldest message so at least one free slot remains.
+        client
+            .results
+            .push_back(Ok(b"+CPMS: \"SM_P\",3,3,\"SM_P\",3,3,\"SM_P\",3,3\r\n"));
+        client.results.push_back(Ok(
+            b"+CMGR: \"REC READ\",\"002B0031\",\"\",\"26/01/02,10:00:00+00\"\r\n0061\r\n",
+        ));
+        client.results.push_back(Ok(
+            b"+CMGR: \"REC READ\",\"002B0031\",\"\",\"26/01/01,10:00:00+00\"\r\n0062\r\n",
+        ));
+        client.results.push_back(Ok(
+            b"+CMGR: \"REC UNREAD\",\"002B0031\",\"\",\"26/01/03,10:00:00+00\"\r\n0063\r\n",
+        ));
+        client.results.push_back(Ok(b""));
+        let mut pico = crate::at::tests::PicoMock::default();
+
+        assert_eq!(1, prune_old_sms(&mut client, &mut pico, 3).await);
+        assert_eq!(client.sent_commands.back().unwrap(), "AT+CMGD=2,0\r");
     }
 }
