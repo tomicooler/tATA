@@ -9,7 +9,7 @@ use defmt::info;
 
 use crate::at::NoResponse;
 use crate::hexstr::UCS2HexString;
-use crate::utils::{send_command_logged, send_command_logged_retry};
+use crate::utils::{AtatError, send_command_logged, send_command_logged_retry};
 
 // 4.2.1 AT+CMGD Delete SMS Message
 // AT+CMGD=<index>[,<delflag>]
@@ -162,9 +162,49 @@ pub struct SMSDataResponse {
     mr: i32, // GSM 03.40 TP-Message-Reference in integer format
 }
 
+/// Maximum number of unread SMS indices collected in a single sweep.
+pub const MAX_UNREAD_SMS_LIST: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UnreadSmsListResponse {
+    pub indices: atat::heapless::Vec<u32, MAX_UNREAD_SMS_LIST>,
+}
+
+impl atat::AtatResp for UnreadSmsListResponse {}
+
 // 4.2.3 AT+CMGL List SMS Messages from Preferred Store
 // AT+CMGL=<stat>[,<mode>]
-// Not Implemented, Read SMS one by one will be enough for this project
+// NOTE: Do NOT register `+CMGL` as a URC in `urc.rs`; all `+CMGL:` lines belong to this response.
+#[derive(Clone, Debug, Format, AtatCmd)]
+#[at_cmd("+CMGL", UnreadSmsListResponse, parse = parse_cmgl_unread_indices, timeout_ms = 5000)]
+pub struct AtListSmsMessagesWrite {
+    pub stat: String<16>,
+    pub mode: Option<ReadSMSMode>,
+}
+
+fn parse_cmgl_unread_indices(response: &[u8]) -> Result<UnreadSmsListResponse, AtatError> {
+    let mut indices = atat::heapless::Vec::new();
+    for raw_line in response.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let Some(rest) = line.strip_prefix(b"+CMGL:") else {
+            continue;
+        };
+        let Ok(rest_str) = core::str::from_utf8(rest) else {
+            continue;
+        };
+        let rest_str = rest_str.trim_start();
+        let Some((idx_str, after_idx)) = rest_str.split_once(',') else {
+            continue;
+        };
+        if !after_idx.trim_start().starts_with("\"REC UNREAD\"") {
+            continue;
+        }
+        if let Ok(idx) = idx_str.trim().parse::<u32>() {
+            let _ = indices.push(idx);
+        }
+    }
+    Ok(UnreadSmsListResponse { indices })
+}
 
 // 4.2.4 AT+CMGR Read SMS Message
 // AT+CMGR=<index>[,<mode>]
@@ -494,6 +534,89 @@ pub async fn delete_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
 
 const MAX_SMS_SCAN_SLOTS: u32 = 200;
 
+/// Lists the storage indices of all `REC UNREAD` SMS messages without changing their read
+/// status. Uses `AT+CMGL="REC UNREAD",1` (temporarily in `IRA` charset so `"REC UNREAD"` is
+/// plain ASCII and replies stay compact), unconditionally restores `UCS2`, and falls back to
+/// per-slot `AT+CMGR=<idx>,1` scanning if `AT+CMGL` fails (e.g. response buffer overflow).
+pub async fn list_unread_sms_indices<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
+    client: &mut T,
+    pico: &mut U,
+) -> atat::heapless::Vec<u32, MAX_UNREAD_SMS_LIST> {
+    let mut cmgl_indices = None;
+
+    if send_command_logged(
+        client,
+        &AtSelectTECharsetWrite {
+            chset: String::try_from("IRA").unwrap(),
+        },
+        "AtSelectTECharsetWrite IRA",
+    )
+    .await
+    .is_ok()
+    {
+        if let Ok(resp) = send_command_logged(
+            client,
+            &AtListSmsMessagesWrite {
+                stat: String::try_from("REC UNREAD").unwrap(),
+                mode: Some(ReadSMSMode::NotChangeStatusOfSMSRecord),
+            },
+            "AtListSmsMessagesWrite",
+        )
+        .await
+        {
+            cmgl_indices = Some(resp.indices);
+        }
+
+        send_command_logged(
+            client,
+            &AtSelectTECharsetWrite {
+                chset: String::try_from("UCS2").unwrap(),
+            },
+            "AtSelectTECharsetWrite UCS2",
+        )
+        .await
+        .ok();
+    }
+
+    if let Some(indices) = cmgl_indices {
+        return indices;
+    }
+
+    // Fallback: scan occupied slots one-by-one in UCS2 mode without marking them read.
+    let mut indices = atat::heapless::Vec::new();
+    let Ok(storage) = send_command_logged(
+        client,
+        &AtPreferredSmsStorageRead,
+        "AtPreferredSmsStorageRead",
+    )
+    .await
+    else {
+        return indices;
+    };
+
+    let scan_limit = storage.total1.min(MAX_SMS_SCAN_SLOTS);
+    let mut seen = 0u32;
+    for index in 1..=scan_limit {
+        if seen >= storage.used1 {
+            break;
+        }
+        if let Ok(sms) = read_sms_with_mode(
+            client,
+            pico,
+            index,
+            Some(ReadSMSMode::NotChangeStatusOfSMSRecord),
+        )
+        .await
+        {
+            seen += 1;
+            if sms.stat == SmsStat::ReceivedUnread && indices.push(index).is_err() {
+                break;
+            }
+        }
+    }
+    indices
+}
+
 /// Deletes the oldest SMS messages until at most `keep_n` remain in `<mem1>`.
 /// Returns the number of deleted messages.
 pub async fn prune_old_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
@@ -524,7 +647,7 @@ pub async fn prune_old_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
     }
 
     let scan_limit = storage.total1.min(MAX_SMS_SCAN_SLOTS);
-    let mut entries: alloc::vec::Vec<(u32, i64)> = alloc::vec::Vec::new();
+    let mut entries: alloc::vec::Vec<(bool, i64, u32)> = alloc::vec::Vec::new();
 
     for index in 1..=scan_limit {
         if entries.len() as u32 >= storage.used1 {
@@ -538,7 +661,11 @@ pub async fn prune_old_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
         )
         .await
         {
-            entries.push((index, sms.unix_timestamp_millis));
+            entries.push((
+                sms.stat == SmsStat::ReceivedUnread,
+                sms.unix_timestamp_millis,
+                index,
+            ));
         }
     }
 
@@ -546,12 +673,12 @@ pub async fn prune_old_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
         return 0;
     }
 
-    // Oldest first; tie-break by lower slot index.
-    entries.sort_unstable_by_key(|&(index, ts)| (ts, index));
+    // Delete already-read messages before unread ones, oldest first, tie-break by lower index.
+    entries.sort_unstable();
     let to_delete = entries.len() - effective_keep as usize;
     let mut deleted = 0u32;
 
-    for (index, _) in entries.into_iter().take(to_delete) {
+    for (_, _, index) in entries.into_iter().take(to_delete) {
         if delete_sms(client, pico, index).await.is_ok() {
             deleted += 1;
         }
@@ -1008,5 +1135,96 @@ mod tests {
 
         assert_eq!(1, prune_old_sms(&mut client, &mut pico, 3).await);
         assert_eq!(client.sent_commands.back().unwrap(), "AT+CMGD=2,0\r");
+    }
+
+    cmd_serialization_tests! {
+        test_at_list_sms_messages_write: (
+            AtListSmsMessagesWrite {
+                stat: String::try_from("REC UNREAD").unwrap(),
+                mode: Some(ReadSMSMode::NotChangeStatusOfSMSRecord),
+            },
+            "AT+CMGL=\"REC UNREAD\",1\r"
+        ),
+    }
+
+    #[test]
+    fn test_parse_cmgl_unread_indices() {
+        let cmd = AtListSmsMessagesWrite {
+            stat: String::try_from("REC UNREAD").unwrap(),
+            mode: Some(ReadSMSMode::NotChangeStatusOfSMSRecord),
+        };
+        assert_eq!(cmd.parse(Ok(b"")).unwrap().indices.as_slice(), &[]);
+
+        // Includes non-UTF-8 byte in an SMS body and a spoofed +CMGL line without "REC UNREAD".
+        let raw = b"+CMGL: 20,\"REC UNREAD\",\"+36301234567\",\"\",\"26/12/28,15:58:40+04\"\r\n$Tata/abc\xff\r\n+CMGL: 99,\"REC READ\",\"+36301234567\"\r\n+CMGL: 21,\"REC UNREAD\",\"+36301234567\",\"\",\"26/12/28,15:59:41+04\"\r\n$Tata/def\r\n";
+        assert_eq!(cmd.parse(Ok(raw)).unwrap().indices.as_slice(), &[20, 21]);
+    }
+
+    #[tokio::test]
+    async fn test_list_unread_sms_indices_via_cmgl_restores_ucs2() {
+        let mut client = crate::at::tests::ClientMock::default();
+        client.results.push_back(Ok(b"")); // AT+CSCS="IRA"
+        client.results.push_back(Ok(
+            b"+CMGL: 5,\"REC UNREAD\",\"+36301234567\",\"\",\"26/12/28,15:58:40+04\"\r\n$Tata/a\r\n+CMGL: 21,\"REC UNREAD\",\"+36301234567\",\"\",\"26/12/28,15:59:41+04\"\r\n$Tata/b\r\n",
+        ));
+        client.results.push_back(Ok(b"")); // AT+CSCS="UCS2"
+        let mut pico = crate::at::tests::PicoMock::default();
+
+        let indices = list_unread_sms_indices(&mut client, &mut pico).await;
+        assert_eq!(indices.as_slice(), &[5, 21]);
+        assert_eq!(
+            client
+                .sent_commands
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<alloc::vec::Vec<_>>(),
+            alloc::vec![
+                "AT+CSCS=\"IRA\"\r",
+                "AT+CMGL=\"REC UNREAD\",1\r",
+                "AT+CSCS=\"UCS2\"\r",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_list_unread_sms_indices_falls_back_to_slot_scan_on_cmgl_error() {
+        let mut client = crate::at::tests::ClientMock::default();
+        client.results.push_back(Ok(b"")); // AT+CSCS="IRA"
+        client.results.push_back(Err(atat::InternalError::Error)); // AT+CMGL fails
+        client.results.push_back(Ok(b"")); // AT+CSCS="UCS2" restored!
+        // Fallback: AT+CPMS? says 2 used out of 4 slots
+        client
+            .results
+            .push_back(Ok(b"+CPMS: \"MT\",2,4,\"MT\",2,4,\"MT\",2,4\r\n"));
+        // Slot 1: read
+        client.results.push_back(Ok(
+            b"+CMGR: \"REC READ\",\"002B0031\",\"\",\"26/01/01,10:00:00+00\"\r\n0061\r\n",
+        ));
+        // Slot 2: empty
+        client.results.push_back(Err(atat::InternalError::Error));
+        // Slot 3: unread
+        client.results.push_back(Ok(
+            b"+CMGR: \"REC UNREAD\",\"002B0031\",\"\",\"26/01/02,10:00:00+00\"\r\n0062\r\n",
+        ));
+        let mut pico = crate::at::tests::PicoMock::default();
+
+        let indices = list_unread_sms_indices(&mut client, &mut pico).await;
+        assert_eq!(indices.as_slice(), &[3]);
+        assert_eq!(
+            client
+                .sent_commands
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<alloc::vec::Vec<_>>(),
+            alloc::vec![
+                "AT+CSCS=\"IRA\"\r",
+                "AT+CMGL=\"REC UNREAD\",1\r",
+                "AT+CSCS=\"UCS2\"\r",
+                "AT+CPMS?\r",
+                "AT+CMGR=1,1\r",
+                "AT+CMGR=2,1\r",
+                "AT+CMGR=3,1\r",
+            ]
+        );
     }
 }

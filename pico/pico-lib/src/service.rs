@@ -381,6 +381,32 @@ impl Service {
         sms::prune_old_sms(client, pico, self.cfg.keep_n_sms).await;
     }
 
+    /// Sweeps any `REC UNREAD` SMS messages currently stored in SIM868 memory (e.g. received
+    /// while powered off/booting, or whose one-shot `+CMTI` URC was corrupted on UART RX).
+    /// Returns the number of unread messages processed.
+    pub async fn process_unread_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW, S: Store>(
+        &mut self,
+        client: &mut T,
+        pico: &mut U,
+        store: &mut S,
+    ) -> u32 {
+        let indices = sms::list_unread_sms_indices(client, pico).await;
+        if indices.is_empty() {
+            return 0;
+        }
+        info!(
+            "Service: processing {} unread SMS message(s)",
+            indices.len()
+        );
+        let mut processed = 0u32;
+        for index in indices {
+            self.handle_sms_inner(client, pico, store, index).await;
+            processed += 1;
+        }
+        sms::prune_old_sms(client, pico, self.cfg.keep_n_sms).await;
+        processed
+    }
+
     async fn handle_sms_inner<T: atat::asynch::AtatClient, U: crate::at::PicoHW, S: Store>(
         &mut self,
         client: &mut T,
@@ -1755,5 +1781,63 @@ mod tests {
             .handle_charging_started(&mut client, &mut pico, 200_000)
             .await;
         assert!(client.sent_commands.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_process_unread_sms_sweeps_multiple_and_prunes_once() {
+        let mut service = test_service();
+        service.status.location = Some(Location {
+            latitude: 47.4979,
+            longitude: 19.0402,
+            accuracy: 10.0,
+            unix_timestamp_millis: 1_767_271_200_000,
+        });
+        let mut pico = PicoMock::default();
+        let mut store = StoreMock::default();
+        let mut client = ClientMock::default();
+
+        // list_unread_sms_indices: IRA -> AT+CMGL="REC UNREAD",1 -> UCS2
+        client.results.push_back(Ok(b""));
+        client.results.push_back(Ok(
+            b"+CMGL: 20,\"REC UNREAD\",\"+36301234567\",\"\",\"26/12/28,15:58:40+04\"\r\n$tATA/service off/12345\r\n+CMGL: 21,\"REC UNREAD\",\"+36301234567\",\"\",\"26/12/28,15:59:41+04\"\r\n$tATA/park on/12345\r\n",
+        ));
+        client.results.push_back(Ok(b""));
+        // handle_sms_inner(20) -> AT+CMGR=20
+        let sms20 = cmgr_response("REC UNREAD", "+36301234567", "$tATA/service off/12345");
+        client.results.push_back(Ok(sms20.as_bytes()));
+        // handle_sms_inner(21) -> AT+CMGR=21
+        let sms21 = cmgr_response("REC UNREAD", "+36301234567", "$tATA/park on/12345");
+        client.results.push_back(Ok(sms21.as_bytes()));
+        // Single prune_old_sms at the end
+        push_no_prune(&mut client);
+
+        let processed = service
+            .process_unread_sms(&mut client, &mut pico, &mut store)
+            .await;
+        assert_eq!(processed, 2);
+        assert!(!service.cfg.service_enabled);
+        assert!(service.status.park_location.is_some());
+        assert_eq!(store.saved_configs.len(), 1);
+        assert_eq!(store.saved_statuses.len(), 1);
+        assert_eq!(client.sent_commands.back().unwrap(), "AT+CPMS?\r");
+    }
+
+    #[tokio::test]
+    async fn test_process_unread_sms_noop_when_empty() {
+        let mut service = test_service();
+        let mut pico = PicoMock::default();
+        let mut store = StoreMock::default();
+        let mut client = ClientMock::default();
+
+        client.results.push_back(Ok(b"")); // AT+CSCS="IRA"
+        client.results.push_back(Ok(b"")); // AT+CMGL="REC UNREAD",1 (empty)
+        client.results.push_back(Ok(b"")); // AT+CSCS="UCS2"
+
+        let processed = service
+            .process_unread_sms(&mut client, &mut pico, &mut store)
+            .await;
+        assert_eq!(processed, 0);
+        // Must not call AT+CPMS? when no unread messages were processed.
+        assert_eq!(client.sent_commands.len(), 3);
     }
 }

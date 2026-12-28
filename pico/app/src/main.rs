@@ -11,11 +11,11 @@ mod logger;
 
 use atat::asynch::{AtatClient, Client};
 use atat::heapless::String;
-use atat::{AtatCmd, AtatIngress, DefaultDigester, Ingress, ResponseSlot, UrcChannel};
+use atat::{AtatCmd, AtatIngress, Ingress, ResponseSlot, UrcChannel};
 use cortex_m_rt::{ExceptionFrame, exception};
 use defmt::*;
 use embassy_executor::Spawner;
-use embassy_futures::select::{Either4, select, select4};
+use embassy_futures::select::{Either5, select, select5};
 use embassy_rp::Peri;
 use embassy_rp::adc::{Adc, Channel, Config as AdcConfig};
 #[cfg(feature = "rp2350")]
@@ -70,7 +70,7 @@ extern crate alloc;
 #[global_allocator]
 static HEAP: Heap = Heap::empty();
 
-const INGRESS_BUF_SIZE: usize = 1024;
+const INGRESS_BUF_SIZE: usize = 2048;
 const URC_CAPACITY: usize = 16;
 const URC_SUBSCRIBERS: usize = 1;
 const ACTIONABLE_URC_CAPACITY: usize = 8;
@@ -78,6 +78,14 @@ const ACTIONABLE_URC_CAPACITY: usize = 8;
 /// Signaled by `usb_power_task` when USB/charging power (VBUS) rises from LOW to HIGH
 /// while the Pico is already running on battery.
 static CHARGE_STARTED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+/// Signaled by `MonitoringUartRx` or `ResilientDigester` whenever a UART RX framing/read error
+/// or corrupted URC is seen, prompting an `AT+CMGL="REC UNREAD",1` sweep in the main loop.
+static SMS_SCAN_NEEDED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+
+fn signal_sms_scan() {
+    SMS_SCAN_NEEDED.signal(());
+}
 #[cfg(feature = "rp2040")]
 const FLASH_SIZE: usize = 2 * 1024 * 1024;
 #[cfg(feature = "rp2040")]
@@ -165,11 +173,12 @@ async fn main(spawner: Spawner) {
     embassy_rp::interrupt::USBCTRL_IRQ.set_priority(Priority::P2);
     let (writer, reader) = uart.split();
     let writer = ReliableUartTx(writer);
+    let reader = MonitoringUartRx(reader);
 
     static RES_SLOT: ResponseSlot<INGRESS_BUF_SIZE> = ResponseSlot::new();
     static URC_CHANNEL: UrcChannel<urc::Urc, URC_CAPACITY, URC_SUBSCRIBERS> = UrcChannel::new();
     let ingress = Ingress::new(
-        DefaultDigester::<urc::Urc>::default(),
+        urc::ResilientDigester::new(signal_sms_scan as fn()),
         INGRESS_BUF.init([0; INGRESS_BUF_SIZE]),
         &RES_SLOT,
         &URC_CHANNEL,
@@ -236,9 +245,18 @@ async fn main(spawner: Spawner) {
     let sub = URC_CHANNEL.subscribe().unwrap();
     spawner.spawn(urc_filter_task(sub, URC_EVENTS.sender()).unwrap());
 
+    // Sweep any SMS messages received while powered off or during boot/init.
+    service
+        .process_unread_sms(&mut client, &mut pico, &mut store)
+        .await;
+
     pico.clock.schedule_initial_alarm();
-    // Discard any VBUS edge seen during `service.init` (which already handles `call_on_power`).
+    // Discard any VBUS / UART-glitch signals seen during `service.init` and the initial sweep.
     CHARGE_STARTED.reset();
+    SMS_SCAN_NEEDED.reset();
+
+    const GLITCH_SCAN_COOLDOWN: Duration = Duration::from_secs(5);
+    let mut last_glitch_scan: Option<Instant> = None;
 
     loop {
         let call_remaining_ms = service
@@ -251,16 +269,17 @@ async fn main(spawner: Spawner) {
             }
         };
 
-        match select4(
+        match select5(
             pico.clock.wait_for_alarm(),
             URC_EVENTS.receive(),
             call_timeout,
             CHARGE_STARTED.wait(),
+            SMS_SCAN_NEEDED.wait(),
         )
         .await
         {
             // Alarm triggered
-            Either4::First(_) => {
+            Either5::First(_) => {
                 pico.set_led_high();
                 let dt = pico.clock.now();
                 let (p26_raw, temp_c) =
@@ -269,6 +288,12 @@ async fn main(spawner: Spawner) {
                     "ALARM TRIGGERED! Now: {}-{:02}-{:02} {}:{:02}:{:02} Pin26 ADC: {} Temperature: {}",
                     dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second, p26_raw, temp_c
                 );
+
+                // Always sweep unread SMS on periodic wake so commands (e.g. `service on`)
+                // cannot stay stranded even if a one-shot `+CMTI` URC was lost.
+                service
+                    .process_unread_sms(&mut client, &mut pico, &mut store)
+                    .await;
 
                 if service.cfg.service_enabled {
                     service
@@ -282,7 +307,7 @@ async fn main(spawner: Spawner) {
                 pico.set_led_low();
             }
             // Unsolicited Message
-            Either4::Second(u) => {
+            Either5::Second(u) => {
                 pico.set_led_high();
                 let dt = pico.clock.now();
                 let (p26_raw, temp_c) =
@@ -313,20 +338,58 @@ async fn main(spawner: Spawner) {
                 pico.set_led_low();
             }
             // Active call timeout expired
-            Either4::Third(_) => {
+            Either5::Third(_) => {
                 pico.set_led_high();
                 service.handle_call_timeout(&mut client, &mut pico).await;
                 pico.set_led_low();
             }
             // USB / charging power connected while running on battery
-            Either4::Fourth(_) => {
+            Either5::Fourth(_) => {
                 pico.set_led_high();
                 service
                     .handle_charging_started(&mut client, &mut pico, Instant::now().as_millis())
                     .await;
                 pico.set_led_low();
             }
+            // UART RX framing error or corrupt URC: sweep unread SMS after a short debounce
+            Either5::Fifth(_) => {
+                // Coalesce multi-byte framing bursts and let any immediately following valid
+                // URC (e.g. `+CLIP` after a mangled `RING`) drain first.
+                Timer::after(Duration::from_millis(500)).await;
+                if let Some(prev) = last_glitch_scan {
+                    let elapsed = Instant::now().saturating_duration_since(prev);
+                    if elapsed < GLITCH_SCAN_COOLDOWN {
+                        Timer::after(GLITCH_SCAN_COOLDOWN - elapsed).await;
+                    }
+                }
+                SMS_SCAN_NEEDED.reset();
+                last_glitch_scan = Some(Instant::now());
+                pico.set_led_high();
+                info!("UART RX glitch detected; sweeping unread SMS");
+                service
+                    .process_unread_sms(&mut client, &mut pico, &mut store)
+                    .await;
+                pico.set_led_low();
+            }
         }
+    }
+}
+
+/// Wraps `BufferedUartRx` so any UART RX framing/overrun/break error signals `SMS_SCAN_NEEDED`,
+/// allowing the main loop to recover unread SMS whose one-shot `+CMTI` URC was lost.
+struct MonitoringUartRx(BufferedUartRx);
+
+impl embedded_io_async::ErrorType for MonitoringUartRx {
+    type Error = uart::Error;
+}
+
+impl embedded_io_async::Read for MonitoringUartRx {
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+        let res = self.0.read(buf).await;
+        if res.is_err() {
+            SMS_SCAN_NEEDED.signal(());
+        }
+        res
     }
 }
 
@@ -723,13 +786,13 @@ async fn urc_filter_task(
 async fn ingress_task(
     mut ingress: Ingress<
         'static,
-        DefaultDigester<urc::Urc>,
+        urc::ResilientDigester,
         urc::Urc,
         INGRESS_BUF_SIZE,
         URC_CAPACITY,
         URC_SUBSCRIBERS,
     >,
-    mut reader: BufferedUartRx,
+    mut reader: MonitoringUartRx,
 ) -> ! {
     info!("INGRESS TASK SPAWNED");
     ingress.read_from(&mut reader).await
