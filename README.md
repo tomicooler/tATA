@@ -36,7 +36,8 @@ flowchart LR
 | :--- | :--- |
 | **[Install & Build Guide](docs/install-guide.md)** | Hardware requirements, building & flashing Pico 1 (RP2040) / Pico 2 (RP2350), reading RTT & USB CDC logs (`/dev/ttyACM0`), building & installing the Android APK, running tests |
 | **[User Guide](docs/user-guide.md)** | SIM prep, default configuration, ignition-on `bootcall` tips, setup & daily use with the **tATA Android app** and **Human-Readable SMS API**, resolving `Cells: ...` replies with `scripts/cell_locate.py`, known limitations |
-| **[Pico Firmware Architecture](docs/architecture-pico.md)** | `#![no_std]` Embassy task graph, hardware pinout & memory map, `ReliableUartTx`, dual RTT + USB CDC `defmt` logger, `FlashStore`, `BoardClock`, cellular/NITZ clock sync, parking/theft logic, host testing |
+| **[Pico Firmware Architecture](docs/architecture-pico.md)** | `#![no_std]` Embassy task graph, hardware pinout & memory map, `ReliableUartTx`, dual RTT + USB CDC `defmt` logger, low-power optimizations, `FlashStore`, `BoardClock`, cellular/NITZ clock sync, parking/theft logic, host testing |
+| **[Pico Hardware Test Plan](docs/pico-test-plan.md)** | Checklist-style manual test execution plan for validating boot, SMS/call wake from sleep, USB hot-plug, GPS/cell fallback, parking/theft alerts, and battery soak on real hardware |
 | **[Android App Architecture](docs/architecture-android.md)** | Kotlin/Compose/MapLibre structure, multi-device DataStore schema, `$Tata/...` Protobuf SMS pipeline, `BeaconDbClient`, map accuracy/location layers, permissions & unit tests |
 | **[3D-Printable Case Blueprint](case/blueprint.md)** | Enclosure dimensions, internal bay & cable-routing layout, 90° GSM antenna & SMA bulkhead placement, PETG/ASA print settings, BOM, and assembly instructions |
 
