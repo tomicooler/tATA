@@ -21,7 +21,7 @@ use embassy_usb::{Builder, Config as UsbConfig};
 // SEGGER RTT control block & up-channel (matches `defmt-rtt` layout)
 // ---------------------------------------------------------------------------
 
-const RTT_BUF_SIZE: usize = 1024;
+const RTT_BUF_SIZE: usize = 4096;
 const MODE_MASK: u32 = 0b11;
 const MODE_NON_BLOCKING_TRIM: u32 = 1;
 const MODE_BLOCK_IF_FULL: u32 = 2;
@@ -37,37 +37,32 @@ struct RttChannel {
 }
 
 impl RttChannel {
-    fn write_all(&self, mut bytes: &[u8]) {
-        let write = if self.host_is_connected() {
-            Self::blocking_write
+    /// Writes bytes to the RTT up-channel without ever spin-blocking inside `defmt`'s global
+    /// critical section (blocking would lock out `UART0_IRQ` and overflow the 32-byte PL011 RX
+    /// FIFO at 115200 baud). When a debugger is attached, bytes exceeding the 4 KiB ring's free
+    /// space are trimmed cleanly rather than overwriting unread host data.
+    fn write_all(&self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let write = self.write.load(Ordering::Acquire) as usize;
+        if self.host_is_connected() {
+            let read = self.read.load(Ordering::Relaxed) as usize;
+            let available = rtt_available(read, write);
+            if available > 0 {
+                self.write_impl(bytes, write, available);
+            }
         } else {
-            Self::nonblocking_write
-        };
-
-        while !bytes.is_empty() {
-            let consumed = write(self, bytes);
-            if consumed != 0 {
-                bytes = &bytes[consumed..];
+            // No debugger attached: overwrite ring so the latest 4 KiB are always available
+            // if a probe attaches later.
+            let mut rem = bytes;
+            let mut cursor = write;
+            while !rem.is_empty() {
+                let n = self.write_impl(rem, cursor, RTT_BUF_SIZE);
+                cursor = (cursor + n) % RTT_BUF_SIZE;
+                rem = &rem[n..];
             }
         }
-    }
-
-    fn blocking_write(&self, bytes: &[u8]) -> usize {
-        if bytes.is_empty() {
-            return 0;
-        }
-        let read = self.read.load(Ordering::Relaxed) as usize;
-        let write = self.write.load(Ordering::Acquire) as usize;
-        let available = rtt_available(read, write);
-        if available == 0 {
-            return 0;
-        }
-        self.write_impl(bytes, write, available)
-    }
-
-    fn nonblocking_write(&self, bytes: &[u8]) -> usize {
-        let write = self.write.load(Ordering::Acquire) as usize;
-        self.write_impl(bytes, write, RTT_BUF_SIZE)
     }
 
     fn write_impl(&self, bytes: &[u8], cursor: usize, available: usize) -> usize {
