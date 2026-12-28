@@ -7,11 +7,11 @@ use defmt::Format;
 use defmt::info;
 
 use crate::at::NoResponse;
-use crate::utils::send_command_logged;
+use crate::utils::{send_command_logged, send_command_logged_retry};
 
 // 6.2.19 AT+CHFA Swap the Audio Channels
 #[derive(Clone, Debug, Format, AtatCmd)]
-#[at_cmd("+CHFA", NoResponse)]
+#[at_cmd("+CHFA", NoResponse, timeout_ms = 5000)]
 pub struct AtSwapAudioChannelsWrite {
     pub n: AudioChannels,
 }
@@ -106,7 +106,7 @@ pub enum ClipValidity {
 // 6.2.4 AT+CMIC Change the Microphone Gain Level
 // AT+CMIC=<channel>,<gainlevel>
 #[derive(Clone, Debug, Format, AtatCmd)]
-#[at_cmd("+CMIC", NoResponse)]
+#[at_cmd("+CMIC", NoResponse, timeout_ms = 5000)]
 pub struct AtChangeMicrophoneGainLevelWrite {
     pub channel: MicAudioChannels,
     pub gain_level: u8, // 0-15, 0dB - 1.5dB step - +22.5dB, default 10 or 6 on Main channel
@@ -122,7 +122,7 @@ pub enum MicAudioChannels {
 
 // 6.2.50 AT+CEXTERNTONE Close or Open Microphone
 #[derive(Clone, Debug, Format, AtatCmd)]
-#[at_cmd("+CEXTERNTONE", NoResponse)]
+#[at_cmd("+CEXTERNTONE", NoResponse, timeout_ms = 5000)]
 pub struct AtCloseOrOpenMicrophoneWrite {
     pub mode: MicrophoneMode,
 }
@@ -136,7 +136,7 @@ pub enum MicrophoneMode {
 
 // 6.2.56 AT+CMICBIAS Close or Open the MICBIAS
 #[derive(Clone, Debug, Format, AtatCmd)]
-#[at_cmd("+CMICBIAS", NoResponse)]
+#[at_cmd("+CMICBIAS", NoResponse, timeout_ms = 5000)]
 pub struct AtCloseOrOpenMicBiasWrite {
     pub mode: MicrophoneBias,
 }
@@ -148,6 +148,8 @@ pub enum MicrophoneBias {
     On = 1,
 }
 
+const CALL_INIT_RETRIES: u8 = 3;
+
 pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
     client: &mut T,
     _pico: &mut U,
@@ -155,53 +157,58 @@ pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
     // Note, this is NO_SAVE, and by default is enabled on my device.
     // It takes a bit of time, but having an extra Read command messes
     // up the URC handling.
-    send_command_logged(
+    send_command_logged_retry(
         client,
         &AtCallingLineIdentificationPresentationWrite {
             n: ClipMode::EnableClipNotification,
         },
         "AtCallingLineIdentificationPresentationWrite",
+        CALL_INIT_RETRIES,
     )
     .await
     .ok();
 
-    send_command_logged(
+    send_command_logged_retry(
         client,
         &AtSwapAudioChannelsWrite {
             n: AudioChannels::Main,
         },
         "AtSwapAudioChannelsWrite",
+        CALL_INIT_RETRIES,
     )
     .await
     .ok();
 
-    send_command_logged(
+    send_command_logged_retry(
         client,
         &AtChangeMicrophoneGainLevelWrite {
             channel: MicAudioChannels::Main,
             gain_level: 12,
         },
         "AtChangeMicrophoneGainLevelWrite",
+        CALL_INIT_RETRIES,
     )
     .await
     .ok();
 
-    send_command_logged(
+    send_command_logged_retry(
         client,
         &AtCloseOrOpenMicrophoneWrite {
             mode: MicrophoneMode::ReOpen,
         },
         "AtCloseOrOpenMicrophoneWrite",
+        CALL_INIT_RETRIES,
     )
     .await
     .ok();
 
-    send_command_logged(
+    send_command_logged_retry(
         client,
         &AtCloseOrOpenMicBiasWrite {
             mode: MicrophoneBias::On,
         },
         "AtCloseOrOpenMicBiasWrite",
+        CALL_INIT_RETRIES,
     )
     .await
     .ok();
@@ -377,6 +384,23 @@ mod tests {
         assert_eq!("AT+CMIC=1,12\r", client.sent_commands.get(2).unwrap());
         assert_eq!("AT+CEXTERNTONE=0\r", client.sent_commands.get(3).unwrap());
         assert_eq!("AT+CMICBIAS=1\r", client.sent_commands.get(4).unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_call_init_retries_on_transient_timeout() {
+        let mut client = crate::at::tests::ClientMock::default();
+        client.results.push_back(Ok(b"")); // AT+CLIP=1
+        client.results.push_back(Err(atat::InternalError::Timeout)); // AT+CHFA=1 attempt 1
+        client.results.push_back(Ok(b"")); // AT+CHFA=1 attempt 2
+        client.results.push_back(Ok(b"")); // AT+CMIC=1,12
+        client.results.push_back(Ok(b"")); // AT+CEXTERNTONE=0
+        client.results.push_back(Ok(b"")); // AT+CMICBIAS=1
+
+        let mut pico = crate::at::tests::PicoMock::default();
+        init(&mut client, &mut pico).await;
+        assert_eq!(6, client.sent_commands.len());
+        assert_eq!("AT+CHFA=1\r", client.sent_commands[1]);
+        assert_eq!("AT+CHFA=1\r", client.sent_commands[2]);
     }
 
     #[tokio::test]

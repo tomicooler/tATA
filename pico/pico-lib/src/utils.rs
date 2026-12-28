@@ -213,6 +213,25 @@ pub async fn send_command_logged<T: atat::asynch::AtatClient, U: atat::AtatCmd>(
     r
 }
 
+/// Sends an AT command via `send_command_logged`, retrying up to `attempts` total times on error
+/// (e.g. a transient UART framing error or timeout during GSM registration bursts).
+pub async fn send_command_logged_retry<T: atat::asynch::AtatClient, U: atat::AtatCmd>(
+    client: &mut T,
+    command: &U,
+    context: &str,
+    attempts: u8,
+) -> Result<<U as atat::AtatCmd>::Response, atat::Error> {
+    let total = attempts.max(1);
+    let mut last_err = atat::Error::Timeout;
+    for _ in 0..total {
+        match send_command_logged(client, command, context).await {
+            Ok(resp) => return Ok(resp),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
