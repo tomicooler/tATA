@@ -377,9 +377,10 @@ impl<'a, W: AsyncWrite, const INGRESS_BUF_SIZE: usize> WakingAtatClient<'a, W, I
             return;
         }
 
-        // Send a wake pulse directly on UART TX and wait >= 100 ms for SIM868 to exit sleep.
+        // Send ESC + wake pulse directly on UART TX and wait >= 100 ms for SIM868 to exit sleep.
+        // ESC also cancels any unfinished AT+CMGS `>` prompt left open across a warm Pico reset.
         let writer = self.inner.inner();
-        let _ = with_timeout(Duration::from_millis(200), writer.write_all(b"AT\r")).await;
+        let _ = with_timeout(Duration::from_millis(200), writer.write_all(b"\x1bAT\r")).await;
         let _ = with_timeout(Duration::from_millis(200), writer.flush()).await;
         Timer::after(MODEM_WAKE_SETTLE).await;
 
@@ -1151,8 +1152,9 @@ impl at::PicoHW for Pico<'_> {
     async fn power_on(&mut self) {
         // SIM868_Series_Hardware_Design_V1.07.pdf §5.3.1 (Figure 15, p. 26)
         //   - Pull PWRKEY low for t > 1s (PIN_14 high drives the NPN inverter)
-        //   - Keep below 1.5s so an already-on module is not triggered to power off
         //   - Serial port becomes active at t > 3.2s after PWRKEY falls
+        // Note: on SIM868 this pulse acts as a power toggle, so `network::init` probes AT
+        // before and between toggles.
         info!("Sim868 power on");
         self.led.set_high();
         self.power.set_high();

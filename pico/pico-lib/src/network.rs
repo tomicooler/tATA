@@ -10,7 +10,7 @@ use crate::at::NoResponse;
 use crate::utils::send_command_logged;
 
 #[derive(Clone, Debug, Format, AtatCmd)]
-#[at_cmd("AT", NoResponse, cmd_prefix = "", timeout_ms = 5000)]
+#[at_cmd("AT", NoResponse, cmd_prefix = "", timeout_ms = 500)]
 pub struct AtInit;
 
 /// Short-timeout `AT` probe used to confirm UART responsiveness after waking SIM868 from
@@ -275,7 +275,7 @@ pub async fn set_modem_clock_utc<T: atat::asynch::AtatClient>(client: &mut T, un
 extern crate std;
 
 const FIXED_BAUD_RATE: u32 = 115_200;
-const AT_SYNC_ATTEMPTS: u8 = 5;
+const AT_SYNC_ATTEMPTS: u8 = 3;
 const SIM_READY_ATTEMPTS: u8 = 10;
 const NETWORK_REG_ATTEMPTS: u8 = 30;
 
@@ -287,7 +287,7 @@ async fn sync_at<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
         if send_command_logged(client, &AtInit, "AtInit").await.is_ok() {
             return true;
         }
-        pico.sleep(500).await;
+        pico.sleep(200).await;
     }
     false
 }
@@ -331,15 +331,14 @@ async fn soft_reset_module<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
 pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(client: &mut T, pico: &mut U) {
     loop {
         // 1. Probe AT first (handles autobauding and avoids toggling an already-on module).
+        // Because PWRKEY is a toggle without a STATUS feedback GPIO, only toggle once per
+        // iteration and re-probe: if the module was OFF, one pulse turns it ON; if it was
+        // ON-but-unresponsive, pulse 1 powers it OFF and the next iteration turns it ON
+        // (never back-to-back power_off + power_on, which flips an OFF module OFF -> ON -> OFF).
         if !sync_at(client, pico).await {
-            info!("SIM868 not responding, powering on");
+            info!("SIM868 not responding, toggling power");
             pico.power_on().await;
-            if !sync_at(client, pico).await {
-                info!("SIM868 still not responding, attempting power cycle");
-                pico.power_off().await;
-                pico.power_on().await;
-                continue;
-            }
+            continue;
         }
 
         // 2. Disable echo, lock fixed baud rate (enables RDY on future boots), ensure full RF.
@@ -762,7 +761,7 @@ mod tests {
     #[tokio::test]
     async fn test_init_network_powers_on_when_unresponsive() {
         let mut client = crate::at::tests::ClientMock::default();
-        // Initial 5 AT probes fail -> triggers power_on().
+        // Initial AT probes fail -> triggers power_on().
         for _ in 0..AT_SYNC_ATTEMPTS {
             client.results.push_back(Err(atat::InternalError::Error));
         }
@@ -800,8 +799,6 @@ mod tests {
                 "AT\r",
                 "AT\r",
                 "AT\r",
-                "AT\r",
-                "AT\r",
                 "ATE0\r",
                 "AT+IPR=115200\r",
                 "AT+CFUN?\r",
@@ -818,6 +815,36 @@ mod tests {
                 "AT+CSCLK=2\r",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn test_init_network_recovers_wedged_modem_with_single_toggles() {
+        let mut client = crate::at::tests::ClientMock::default();
+        // Pass 1: wedged already-on modem fails AT sync -> 1st power_on() toggles it OFF.
+        for _ in 0..AT_SYNC_ATTEMPTS {
+            client.results.push_back(Err(atat::InternalError::Timeout));
+        }
+        // Pass 2: now-OFF modem fails AT sync -> 2nd power_on() toggles it ON.
+        for _ in 0..AT_SYNC_ATTEMPTS {
+            client.results.push_back(Err(atat::InternalError::Timeout));
+        }
+        // Pass 3: freshly booted modem responds immediately without ever calling power_off().
+        client.results.push_back(Ok(b"")); // AT
+        client.results.push_back(Ok(b"")); // ATE0
+        client.results.push_back(Ok(b"")); // AT+IPR=115200
+        client.results.push_back(Ok(b"1")); // AT+CFUN? full
+        client.results.push_back(Ok(b"1")); // AT+CLTS? enabled
+        client.results.push_back(Ok(b"READY")); // AT+CPIN?
+        client.results.push_back(Ok(b"0,1")); // AT+CREG? Registered
+        client.results.push_back(Ok(b"19,0")); // AT+CSQ
+        client.results.push_back(Ok(b"0,0,\"PANNON GSM\"")); // AT+COPS?
+        client.results.push_back(Ok(b"2")); // AT+CSCLK? already auto
+
+        let mut pico = crate::at::tests::PicoMock::default();
+        init(&mut client, &mut pico).await;
+
+        assert_eq!(2, pico.power_on_calls);
+        assert_eq!(0, pico.power_off_calls);
     }
 
     #[tokio::test]
