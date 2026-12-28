@@ -9,25 +9,34 @@ compile_error!("Enable either the `rp2040` or `rp2350` feature.");
 
 mod logger;
 
-use atat::asynch::Client;
+use atat::asynch::{AtatClient, Client};
 use atat::heapless::String;
-use atat::{AtatIngress, DefaultDigester, Ingress, ResponseSlot, UrcChannel};
+use atat::{AtatCmd, AtatIngress, DefaultDigester, Ingress, ResponseSlot, UrcChannel};
 use cortex_m_rt::{ExceptionFrame, exception};
 use defmt::*;
 use embassy_executor::Spawner;
-use embassy_futures::select::{Either3, select3};
+use embassy_futures::select::{Either3, select, select3};
 use embassy_rp::Peri;
-use embassy_rp::adc::{Adc, Channel, Config, InterruptHandler as AdcInterruptHandler};
+use embassy_rp::adc::{Adc, Channel, Config as AdcConfig};
 #[cfg(feature = "rp2350")]
 use embassy_rp::aon_timer::{AonTimer, Config as AonTimerConfig, DateTime, DayOfWeek};
 use embassy_rp::bind_interrupts;
+use embassy_rp::clocks::{
+    AdcClkConfig, AdcClkSrc, ClockConfig, CoreVoltage, PeriClkSrc, PllConfig, RefClkConfig,
+    RefClkSrc, SysClkConfig, SysClkSrc, UsbClkConfig, UsbClkSrc, XoscConfig,
+};
+#[cfg(feature = "rp2040")]
+use embassy_rp::clocks::{RtcClkConfig, RtcClkSrc};
+use embassy_rp::config::Config as RpConfig;
 use embassy_rp::flash::{Async as FlashAsync, Flash};
-use embassy_rp::gpio::{Level, Output, Pull};
+use embassy_rp::gpio::{Input, Level, Output, Pull};
+use embassy_rp::interrupt::InterruptExt;
+use embassy_rp::pac;
 #[cfg(feature = "rp2350")]
 use embassy_rp::peripherals::POWMAN;
 #[cfg(feature = "rp2040")]
 use embassy_rp::peripherals::RTC;
-use embassy_rp::peripherals::{DMA_CH0, FLASH, UART0, USB};
+use embassy_rp::peripherals::{ADC, ADC_TEMP_SENSOR, DMA_CH0, FLASH, PIN_26, UART0, USB};
 #[cfg(feature = "rp2040")]
 use embassy_rp::rtc::{DateTime, DateTimeFilter, DayOfWeek, Rtc};
 use embassy_rp::uart::{
@@ -36,9 +45,11 @@ use embassy_rp::uart::{
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::{Channel as SyncChannel, Sender};
 use embassy_sync::pubsub;
-use embassy_time::{Duration, Timer, with_timeout};
+use embassy_time::{Duration, Instant, Timer, with_timeout};
 use embedded_alloc::LlffHeap as Heap;
+use embedded_io_async::Write as AsyncWrite;
 use panic_probe as _;
+use pico_lib::network::AtWake;
 use pico_lib::service::{Configuration, DeviceStatus, Service};
 use pico_lib::store::{
     KEY_CONFIG, KEY_STATUS, MAX_RECORD_SIZE, Store, decode_config, decode_status, encode_config,
@@ -78,7 +89,6 @@ const STORAGE_END: u32 = 0x40_0000;
 
 bind_interrupts!(struct Irqs {
     UART0_IRQ => BufferedInterruptHandler<UART0>;
-    ADC_IRQ_FIFO => AdcInterruptHandler;
     #[cfg(feature = "rp2040")]
     RTC_IRQ => embassy_rp::rtc::InterruptHandler;
     #[cfg(feature = "rp2350")]
@@ -96,11 +106,26 @@ async fn main(spawner: Spawner) {
         static HEAP_MEM: StaticCell<[MaybeUninit<u8>; HEAP_SIZE]> = StaticCell::new();
         unsafe { HEAP.init(HEAP_MEM.uninit().as_mut_ptr() as usize, HEAP_SIZE) }
     }
-    let p = embassy_rp::init(Default::default());
-    logger::spawn_usb(&spawner, p.USB, Irqs);
+    let mut p = embassy_rp::init(low_power_clock_config());
+    init_low_power_hardware();
 
-    Timer::after(Duration::from_secs(2)).await;
-    info!("STARTED");
+    // PIN_24 is VBUS sense on both Raspberry Pi Pico (RP2040) and Pico 2 (RP2350).
+    // Only spin up PLL_USB + USB CDC-ACM while VBUS is present; when running on battery
+    // (or after the car ignition turns off USB power), PLL_USB and USBCTRL power down and
+    // the MCU runs directly off the 12 MHz XOSC crystal.
+    let vbus = Input::new(p.PIN_24, Pull::None);
+    let booted_on_usb = vbus.is_high();
+    if booted_on_usb {
+        enter_usb_clocks();
+    } else {
+        enter_battery_clocks();
+    }
+    spawner.spawn(usb_power_task(p.USB, vbus, booted_on_usb).unwrap());
+
+    if booted_on_usb {
+        Timer::after(Duration::from_secs(2)).await;
+    }
+    info!("STARTED (usb_vbus={})", booted_on_usb);
 
     let watchdog = Watchdog::new(p.WATCHDOG);
     log_reset_reason(&watchdog);
@@ -114,10 +139,6 @@ async fn main(spawner: Spawner) {
         #[cfg(feature = "rp2350")]
         clock: BoardClock::new(p.POWMAN, Irqs),
     };
-
-    let mut adc = Adc::new(p.ADC, Irqs, Config::default());
-    let mut p26 = Channel::new_pin(p.PIN_26, Pull::None);
-    let mut ts = Channel::new_temp_sensor(p.ADC_TEMP_SENSOR);
 
     let (tx_pin, rx_pin, uart) = (p.PIN_0, p.PIN_1, p.UART0);
 
@@ -145,12 +166,13 @@ async fn main(spawner: Spawner) {
         &URC_CHANNEL,
     );
     static BUF: StaticCell<[u8; 2048]> = StaticCell::new();
-    let mut client = Client::new(
+    let raw_client = Client::new(
         writer,
         &RES_SLOT,
         BUF.init([0; 2048]),
         atat::Config::default(),
     );
+    let mut client = WakingAtatClient::new(raw_client);
 
     spawner.spawn(ingress_task(ingress, reader).unwrap());
 
@@ -229,16 +251,11 @@ async fn main(spawner: Spawner) {
             Either3::First(_) => {
                 pico.set_led_high();
                 let dt = pico.clock.now();
+                let (p26_raw, temp_c) =
+                    read_diagnostics(&mut p.ADC, &mut p.PIN_26, &mut p.ADC_TEMP_SENSOR);
                 info!(
                     "ALARM TRIGGERED! Now: {}-{:02}-{:02} {}:{:02}:{:02} Pin26 ADC: {} Temperature: {}",
-                    dt.year,
-                    dt.month,
-                    dt.day,
-                    dt.hour,
-                    dt.minute,
-                    dt.second,
-                    adc.read(&mut p26).await.unwrap(),
-                    convert_to_celsius(adc.read(&mut ts).await.unwrap())
+                    dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second, p26_raw, temp_c
                 );
 
                 if service.cfg.service_enabled {
@@ -256,16 +273,11 @@ async fn main(spawner: Spawner) {
             Either3::Second(u) => {
                 pico.set_led_high();
                 let dt = pico.clock.now();
+                let (p26_raw, temp_c) =
+                    read_diagnostics(&mut p.ADC, &mut p.PIN_26, &mut p.ADC_TEMP_SENSOR);
                 info!(
                     "URC! Now: {}-{:02}-{:02} {}:{:02}:{:02} Pin26 ADC: {} Temperature: {}",
-                    dt.year,
-                    dt.month,
-                    dt.day,
-                    dt.hour,
-                    dt.minute,
-                    dt.second,
-                    adc.read(&mut p26).await.unwrap(),
-                    convert_to_celsius(adc.read(&mut ts).await.unwrap())
+                    dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second, p26_raw, temp_c
                 );
                 match u {
                     urc::Urc::ClipUrc(v) => {
@@ -325,6 +337,420 @@ impl embedded_io_async::Write for ReliableUartTx {
             }
         }
     }
+}
+
+/// Wraps `atat::asynch::Client` to wake SIM868 from `AT+CSCLK=2` automatic slow-clock sleep
+/// before sending commands after an idle interval.
+///
+/// Per SIM800 AT Command Manual §6.2.20 and SIM868 Hardware Design §5.4.1.3–5.4.1.4:
+/// - SIM868 enters sleep after 5 s of UART RXD inactivity (with no active call/interrupt).
+/// - To wake from sleep mode 2, send at least one character (the first byte is discarded),
+///   wait > 100 ms, then send AT commands.
+/// - `last_activity` is refreshed whenever a command completes without timing out, so chained
+///   exchanges like `AT+CMGS` -> `AtSMSData` (< 50 ms apart) never inject wake bytes.
+struct WakingAtatClient<'a, W: AsyncWrite, const INGRESS_BUF_SIZE: usize> {
+    inner: Client<'a, W, INGRESS_BUF_SIZE>,
+    last_activity: Option<Instant>,
+}
+
+const MODEM_SLEEP_IDLE_THRESHOLD: Duration = Duration::from_millis(4_000);
+const MODEM_WAKE_SETTLE: Duration = Duration::from_millis(150);
+
+impl<'a, W: AsyncWrite, const INGRESS_BUF_SIZE: usize> WakingAtatClient<'a, W, INGRESS_BUF_SIZE> {
+    fn new(inner: Client<'a, W, INGRESS_BUF_SIZE>) -> Self {
+        Self {
+            inner,
+            last_activity: None,
+        }
+    }
+
+    async fn wake_if_idle(&mut self) {
+        let needs_wake = match self.last_activity {
+            None => true,
+            Some(t) => t.elapsed() >= MODEM_SLEEP_IDLE_THRESHOLD,
+        };
+        if !needs_wake {
+            return;
+        }
+
+        // Send a wake pulse directly on UART TX and wait >= 100 ms for SIM868 to exit sleep.
+        let writer = self.inner.inner();
+        let _ = with_timeout(Duration::from_millis(200), writer.write_all(b"AT\r")).await;
+        let _ = with_timeout(Duration::from_millis(200), writer.flush()).await;
+        Timer::after(MODEM_WAKE_SETTLE).await;
+
+        // `Client::send` resets `ResponseSlot` before writing, discarding any OK/ERROR from the
+        // raw wake pulse and verifying UART synchronization before the caller's command runs.
+        if self.inner.send(&AtWake).await.is_ok() {
+            self.last_activity = Some(Instant::now());
+        }
+    }
+
+    fn record_result<R>(&mut self, res: &Result<R, atat::Error>) {
+        match res {
+            Err(atat::Error::Timeout) => self.last_activity = None,
+            _ => self.last_activity = Some(Instant::now()),
+        }
+    }
+}
+
+impl<W: AsyncWrite, const INGRESS_BUF_SIZE: usize> embedded_io_async::ErrorType
+    for WakingAtatClient<'_, W, INGRESS_BUF_SIZE>
+{
+    type Error = atat::Error;
+}
+
+impl<W: AsyncWrite, const INGRESS_BUF_SIZE: usize> AtatClient
+    for WakingAtatClient<'_, W, INGRESS_BUF_SIZE>
+{
+    type Writer = W;
+
+    fn inner(&mut self) -> &mut Self::Writer {
+        self.inner.inner()
+    }
+
+    async fn send_with<Cmd: AtatCmd>(
+        &mut self,
+        cmd: &Cmd,
+        write: impl AsyncFnOnce(
+            &mut Self::Writer,
+        )
+            -> Result<(), <Self::Writer as embedded_io_async::ErrorType>::Error>,
+    ) -> Result<Cmd::Response, atat::Error> {
+        self.wake_if_idle().await;
+        let res = self.inner.send_with(cmd, write).await;
+        self.record_result(&res);
+        res
+    }
+
+    async fn send<Cmd: AtatCmd>(&mut self, cmd: &Cmd) -> Result<Cmd::Response, atat::Error> {
+        self.wake_if_idle().await;
+        let res = self.inner.send(cmd).await;
+        self.record_result(&res);
+        res
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Low-power clock & VBUS-gated USB management (RP2040 & RP2350)
+// ---------------------------------------------------------------------------
+
+/// Configures RP2040 / RP2350 without `PLL_SYS` and with `clk_ref`, `clk_peri`, `clk_adc`, and
+/// `clk_rtc` (RP2040) all sourced directly from the 12 MHz `XOSC` crystal.
+///
+/// This keeps UART0 (115200 baud, 0.08% error), `embassy-time` (1 MHz tick), watchdog, ADC, and
+/// RTC / AonTimer completely invariant while `PLL_USB` and `clk_sys` (48 MHz <-> 12 MHz) toggle
+/// dynamically based on USB VBUS presence.
+fn low_power_clock_config() -> RpConfig {
+    let mut clocks = ClockConfig::default();
+    clocks.rosc = None;
+    clocks.xosc = Some(XoscConfig {
+        hz: 12_000_000,
+        sys_pll: None,
+        usb_pll: Some(PllConfig {
+            refdiv: 1,
+            fbdiv: 120,
+            post_div1: 6,
+            post_div2: 5,
+        }),
+        delay_multiplier: 128,
+    });
+    clocks.ref_clk = RefClkConfig {
+        src: RefClkSrc::Xosc,
+        div: 1,
+    };
+    clocks.sys_clk = SysClkConfig {
+        src: SysClkSrc::Ref,
+        div_int: 1,
+        div_frac: 0,
+    };
+    clocks.peri_clk_src = Some(PeriClkSrc::Xosc);
+    clocks.usb_clk = Some(UsbClkConfig {
+        src: UsbClkSrc::PllUsb,
+        div: 1,
+        phase: 0,
+    });
+    clocks.adc_clk = Some(AdcClkConfig {
+        src: AdcClkSrc::Xosc,
+        div: 1,
+        phase: 0,
+    });
+    #[cfg(feature = "rp2040")]
+    {
+        clocks.rtc_clk = Some(RtcClkConfig {
+            src: RtcClkSrc::Xosc,
+            div_int: 256,
+            div_frac: 0,
+            phase: 0,
+        });
+    }
+    clocks.core_voltage = CoreVoltage::V1_10;
+    RpConfig::new(clocks)
+}
+
+/// Powers down the unused ring oscillator, holds unused peripherals in reset, and configures
+/// hardware `SLEEP_EN0/1` clock gating for `WFE` idle in `embassy-executor`.
+fn init_low_power_hardware() {
+    // 1. Disable ROSC now that clk_ref and clk_sys run off XOSC.
+    pac::ROSC
+        .ctrl()
+        .write(|w| w.set_enable(pac::rosc::vals::Enable::DISABLE));
+
+    // 2. Put unused peripherals back into reset (embassy_rp::clocks::init unresets all of them).
+    pac::RESETS.reset().modify(|w| {
+        w.set_i2c0(true);
+        w.set_i2c1(true);
+        w.set_spi0(true);
+        w.set_spi1(true);
+        w.set_pwm(true);
+        w.set_pio0(true);
+        w.set_pio1(true);
+        w.set_uart1(true);
+        w.set_jtag(true);
+        #[cfg(feature = "rp2350")]
+        {
+            w.set_pio2(true);
+            w.set_hstx(true);
+        }
+    });
+
+    // 3. Gate unused clocks during WFE sleep while keeping UART0, RTC/POWMAN, Timer/Ticks,
+    // Watchdog, IO/Pads (VBUS IRQ), SRAM/Busfabric/XIP (SWD/RTT), DMA, and XOSC awake.
+    configure_sleep_clocks(false);
+    // Set ARM Cortex-M SCR.SLEEPDEEP (bit 2) so WFE switches from WAKE_EN to SLEEP_EN.
+    unsafe {
+        (*cortex_m::peripheral::SCB::PTR)
+            .scr
+            .modify(|r| r | (1 << 2));
+    }
+}
+
+fn configure_sleep_clocks(usb_enabled: bool) {
+    let c = pac::CLOCKS;
+    #[cfg(feature = "rp2040")]
+    {
+        c.sleep_en0().write(|w| {
+            w.set_clk_sys_clocks(true);
+            w.set_clk_sys_busfabric(true);
+            w.set_clk_sys_dma(true);
+            w.set_clk_sys_io(true);
+            w.set_clk_sys_pads(true);
+            w.set_clk_sys_pll_usb(usb_enabled);
+            w.set_clk_rtc_rtc(true);
+            w.set_clk_sys_rtc(true);
+            w.set_clk_sys_sio(true);
+            w.set_clk_sys_sram0(true);
+            w.set_clk_sys_sram1(true);
+            w.set_clk_sys_sram2(true);
+            w.set_clk_sys_sram3(true);
+        });
+        c.sleep_en1().write(|w| {
+            w.set_clk_sys_sram4(true);
+            w.set_clk_sys_sram5(true);
+            w.set_clk_sys_timer(true);
+            w.set_clk_peri_uart0(true);
+            w.set_clk_sys_uart0(true);
+            w.set_clk_sys_usbctrl(usb_enabled);
+            w.set_clk_usb_usbctrl(usb_enabled);
+            w.set_clk_sys_watchdog(true);
+            w.set_clk_sys_xip(true);
+            w.set_clk_sys_xosc(true);
+        });
+    }
+    #[cfg(feature = "rp2350")]
+    {
+        c.sleep_en0().write(|w| {
+            w.set_clk_sys_clocks(true);
+            w.set_clk_sys_busfabric(true);
+            w.set_clk_sys_dma(true);
+            w.set_clk_sys_io(true);
+            w.set_clk_sys_pads(true);
+            w.set_clk_sys_pll_usb(usb_enabled);
+            w.set_clk_ref_powman(true);
+            w.set_clk_sys_powman(true);
+            w.set_clk_sys_sio(true);
+        });
+        c.sleep_en1().write(|w| {
+            w.set_clk_sys_sram0(true);
+            w.set_clk_sys_sram1(true);
+            w.set_clk_sys_sram2(true);
+            w.set_clk_sys_sram3(true);
+            w.set_clk_sys_sram4(true);
+            w.set_clk_sys_sram5(true);
+            w.set_clk_sys_sram6(true);
+            w.set_clk_sys_sram7(true);
+            w.set_clk_sys_sram8(true);
+            w.set_clk_sys_sram9(true);
+            w.set_clk_ref_ticks(true);
+            w.set_clk_sys_ticks(true);
+            w.set_clk_sys_timer0(true);
+            w.set_clk_peri_uart0(true);
+            w.set_clk_sys_uart0(true);
+            w.set_clk_sys_usbctrl(usb_enabled);
+            w.set_clk_usb(usb_enabled);
+            w.set_clk_sys_watchdog(true);
+            w.set_clk_sys_xip(true);
+            w.set_clk_sys_xosc(true);
+        });
+    }
+}
+
+/// Switches `clk_sys` to 12 MHz `XOSC`, disables `clk_usb`, resets `USBCTRL`, and powers down
+/// `PLL_USB` for minimum battery current draw.
+fn enter_battery_clocks() {
+    use pac::clocks::vals::ClkSysCtrlSrc;
+
+    logger::set_usb_active(false);
+    embassy_rp::interrupt::USBCTRL_IRQ.disable();
+    embassy_rp::interrupt::USBCTRL_IRQ.unpend();
+
+    // Hold USB controller in reset and gate clk_usb.
+    pac::RESETS.reset().modify(|w| w.set_usbctrl(true));
+    pac::CLOCKS.clk_usb_ctrl().modify(|w| w.set_enable(false));
+    configure_sleep_clocks(false);
+
+    // Glitchlessly switch clk_sys back to CLK_REF (12 MHz XOSC).
+    let c = pac::CLOCKS;
+    c.clk_sys_ctrl()
+        .modify(|w| w.set_src(ClkSysCtrlSrc::CLK_REF));
+    #[cfg(feature = "rp2040")]
+    while c.clk_sys_selected().read() != (1 << ClkSysCtrlSrc::CLK_REF as u32) {}
+    #[cfg(feature = "rp2350")]
+    while c.clk_sys_selected().read()
+        != pac::clocks::regs::ClkSysSelected(1 << ClkSysCtrlSrc::CLK_REF as u32)
+    {}
+
+    // Power down PLL_USB completely.
+    pac::PLL_USB.pwr().write(|w| {
+        w.set_pd(true);
+        w.set_vcopd(true);
+        w.set_postdivpd(true);
+        w.set_dsmpd(true);
+    });
+}
+
+/// Powers up `PLL_USB` (48 MHz), switches `clk_sys` to 48 MHz, enables `clk_usb`, and brings
+/// `USBCTRL` out of reset for USB CDC-ACM logging.
+fn enter_usb_clocks() {
+    use pac::clocks::vals::{ClkSysCtrlAuxsrc, ClkSysCtrlSrc, ClkUsbCtrlAuxsrc};
+
+    // 1. Power up PLL_USB (12 MHz * 120 / (6 * 5) = 48 MHz) if currently powered down.
+    let pll = pac::PLL_USB;
+    if pll.pwr().read().pd() || !pll.cs().read().lock() {
+        pll.pwr().write(|w| {
+            w.set_pd(true);
+            w.set_vcopd(true);
+            w.set_postdivpd(true);
+            w.set_dsmpd(true);
+        });
+        cortex_m::asm::delay(10);
+        pll.cs().write(|w| w.set_refdiv(1));
+        pll.fbdiv_int().write(|w| w.set_fbdiv_int(120));
+        pll.pwr().write(|w| {
+            w.set_pd(false);
+            w.set_vcopd(false);
+            w.set_postdivpd(true);
+            w.set_dsmpd(true);
+        });
+        while !pll.cs().read().lock() {}
+        pll.prim().write(|w| {
+            w.set_postdiv1(6);
+            w.set_postdiv2(5);
+        });
+        pll.pwr().modify(|w| w.set_postdivpd(false));
+        cortex_m::asm::delay(100);
+    }
+
+    // 2. Glitchlessly switch clk_sys from CLK_REF -> PLL_USB (48 MHz).
+    // Per RP2040/RP2350 datasheet §2.15.2.1, AUXSRC must be changed in a separate write
+    // while SRC is still CLK_REF before switching SRC to CLKSRC_CLK_SYS_AUX.
+    let c = pac::CLOCKS;
+    c.clk_sys_ctrl()
+        .modify(|w| w.set_src(ClkSysCtrlSrc::CLK_REF));
+    #[cfg(feature = "rp2040")]
+    while c.clk_sys_selected().read() != (1 << ClkSysCtrlSrc::CLK_REF as u32) {}
+    #[cfg(feature = "rp2350")]
+    while c.clk_sys_selected().read()
+        != pac::clocks::regs::ClkSysSelected(1 << ClkSysCtrlSrc::CLK_REF as u32)
+    {}
+    c.clk_sys_ctrl()
+        .modify(|w| w.set_auxsrc(ClkSysCtrlAuxsrc::CLKSRC_PLL_USB));
+    c.clk_sys_ctrl()
+        .modify(|w| w.set_src(ClkSysCtrlSrc::CLKSRC_CLK_SYS_AUX));
+    #[cfg(feature = "rp2040")]
+    while c.clk_sys_selected().read() != (1 << ClkSysCtrlSrc::CLKSRC_CLK_SYS_AUX as u32) {}
+    #[cfg(feature = "rp2350")]
+    while c.clk_sys_selected().read()
+        != pac::clocks::regs::ClkSysSelected(1 << ClkSysCtrlSrc::CLKSRC_CLK_SYS_AUX as u32)
+    {}
+
+    // 3. Enable clk_usb and release USBCTRL from reset.
+    c.clk_usb_div().write(|w| w.set_int(1));
+    c.clk_usb_ctrl().write(|w| {
+        w.set_auxsrc(ClkUsbCtrlAuxsrc::CLKSRC_PLL_USB);
+        w.set_enable(true);
+    });
+    pac::RESETS.reset().modify(|w| w.set_usbctrl(false));
+    while !pac::RESETS.reset_done().read().usbctrl() {}
+
+    configure_sleep_clocks(true);
+    logger::set_usb_active(true);
+}
+
+#[embassy_executor::task]
+async fn usb_power_task(
+    mut usb: Peri<'static, USB>,
+    mut vbus: Input<'static>,
+    mut usb_clocks_on: bool,
+) -> ! {
+    loop {
+        if vbus.is_low() {
+            if usb_clocks_on {
+                enter_battery_clocks();
+                usb_clocks_on = false;
+            }
+            vbus.wait_for_high().await;
+            Timer::after_millis(50).await;
+            if vbus.is_low() {
+                continue;
+            }
+            enter_usb_clocks();
+            info!("USB VBUS connected, CDC logger enabled");
+        } else if !usb_clocks_on {
+            enter_usb_clocks();
+        }
+
+        select(logger::run_usb_cdc(usb.reborrow(), Irqs), async {
+            loop {
+                vbus.wait_for_low().await;
+                Timer::after_millis(50).await;
+                if vbus.is_low() {
+                    break;
+                }
+            }
+        })
+        .await;
+
+        enter_battery_clocks();
+        usb_clocks_on = false;
+        info!("USB VBUS disconnected, entered 12 MHz battery clock mode");
+    }
+}
+
+/// Reads diagnostic ADC channels on demand in blocking mode (~8 us per conversion) and
+/// immediately drops the ADC/temperature sensor drivers so their analog bias circuitry stays
+/// powered off (~150+ uA saved while idle) and `WFE` never stalls with `clk_adc` sleep-gated.
+fn read_diagnostics(
+    adc_peri: &mut Peri<'static, ADC>,
+    pin26: &mut Peri<'static, PIN_26>,
+    temp_sensor: &mut Peri<'static, ADC_TEMP_SENSOR>,
+) -> (u16, f32) {
+    let mut adc = Adc::new_blocking(adc_peri.reborrow(), AdcConfig::default());
+    let mut p26 = Channel::new_pin(pin26.reborrow(), Pull::None);
+    let mut ts = Channel::new_temp_sensor(temp_sensor.reborrow());
+    let p26_raw = adc.blocking_read(&mut p26).unwrap_or(0);
+    let temp_raw = adc.blocking_read(&mut ts).unwrap_or(0);
+    (p26_raw, convert_to_celsius(temp_raw))
 }
 
 #[embassy_executor::task]

@@ -39,9 +39,10 @@ pico/
 | :--- | :--- | :--- | :--- |
 | `PIN_0` / `PIN_1` | `UART0` TX / RX (`115200` baud) | `UART0` TX / RX (`115200` baud) | SIM868 AT command & URC link |
 | `PIN_14` | GPIO Output | GPIO Output | SIM868 `PWRKEY` power toggle |
+| `PIN_24` | GPIO Input (`VBUS` sense) | GPIO Input (`VBUS` sense) | Detects USB power to gate `PLL_USB` and USB CDC-ACM |
 | `PIN_25` | GPIO Output | GPIO Output | Status LED (boot flashes, active event indicator) |
-| `PIN_26` + `ADC_TEMP_SENSOR` | `ADC` | `ADC` | Diagnostic pin & die temperature logging |
-| `USB` (`USBCTRL_IRQ`) | USB FS Device | USB FS Device | USB CDC-ACM `defmt` log streaming (`/dev/ttyACM0`) |
+| `PIN_26` + `ADC_TEMP_SENSOR` | `ADC` (on-demand blocking) | `ADC` (on-demand blocking) | Diagnostic pin & die temperature logging (powered off when idle) |
+| `USB` (`USBCTRL_IRQ`) | USB FS Device (VBUS-gated) | USB FS Device (VBUS-gated) | USB CDC-ACM `defmt` log streaming (`/dev/ttyACM0`, off on battery) |
 | Board Clock | `RTC` (`RTC_IRQ`) | `POWMAN` `AonTimer` (`POWMAN_IRQ_TIMER`) | Wall-clock UTC time & periodic wake-up alarms |
 | Watchdog | `WATCHDOG` (6 s timeout) | `WATCHDOG` (6 s timeout) | Fed every 2 s by `watchdog_task` |
 | Persistent Flash (`STORAGE`) | `0x101F0000..0x10200000` (64 KiB) | `0x103F0000..0x10400000` (64 KiB) | `sequential-storage` `MapStorage` for config & status |
@@ -56,14 +57,13 @@ flowchart TB
     subgraph Logging["Dual defmt Logger (logger.rs)"]
         RTT["SEGGER RTT (_SEGGER_RTT, 1 KiB)"]
         USBRing["Frame-atomic Ring (4 KiB)"]
-        USBDev["usb_device_task (embassy-usb)"]
-        USBCDC["usb_cdc_task (CDC-ACM, DTR-gated)"]
-        USBRing --> USBCDC
+        USBPwr["usb_power_task (VBUS GP24 gated)"]
+        USBRing --> USBPwr
     end
 
     subgraph Modem["SIM868 UART0 + atat"]
         UART_RX["BufferedUartRx (512 B)"]
-        UART_TX["ReliableUartTx (1 KiB TX_BUF)"]
+        UART_TX["WakingAtatClient + ReliableUartTx (1 KiB TX_BUF)"]
         Ingress["ingress_task (atat::Ingress)"]
         URCChan["URC_CHANNEL (PubSub, cap 16)"]
         Filter["urc_filter_task"]
@@ -93,7 +93,25 @@ flowchart TB
 Instead of `defmt-rtt`, the binary provides its own `#[defmt::global_logger]` that mirrors every `rzcobs`-encoded `defmt` frame to two outputs simultaneously:
 
 - **SEGGER RTT:** Exports `_SEGGER_RTT` in SRAM with `.data.defmt-rtt.NAME` (`"defmt\0"`, kept in RAM so it remains readable while XIP flash is disabled during flash writes) and `.uninit.defmt-rtt.BUFFER` (1 KiB). Non-blocking when no debugger is attached; switches to blocking only when `probe-rs` sets `MODE_BLOCK_IF_FULL`.
-- **USB CDC-ACM (`/dev/ttyACM0`):** Stages each `defmt` frame into a 4 KiB power-of-two ring buffer and commits atomically on `end_frame` (dropping whole frames on overflow so `rzcobs` framing never corrupts). `usb_cdc_task` waits for USB enumeration and host DTR, drains frames with Zero-Length Packet (ZLP) termination on 64-byte boundaries, and discards host-to-device RX packets (e.g. Linux `ModemManager` probes). `embassy-usb` is built with `default-features = false` and without the `defmt` feature to prevent log feedback loops.
+- **USB CDC-ACM (`/dev/ttyACM0`):** Stages each `defmt` frame into a 4 KiB power-of-two ring buffer (only while `USB_ACTIVE` is true) and commits atomically on `end_frame` (dropping whole frames on overflow so `rzcobs` framing never corrupts). `usb_power_task` monitors `PIN_24` (VBUS sense) and runs `logger::run_usb_cdc` only while USB power is connected—draining frames with Zero-Length Packet (ZLP) termination on 64-byte boundaries and discarding host-to-device RX packets (e.g. Linux `ModemManager` probes). `embassy-usb` is built with `default-features = false` and without the `defmt` feature to prevent log feedback loops.
+
+## Battery & Low-Power Optimizations
+
+1. **SIM868 automatic slow-clock sleep (`AT+CSCLK=2`):** Enabled at the end of `network::init` (after locking `115200` baud and persisting `AT+CLTS=1` via `AT&W` so `AT+CSCLK=2` stays session-local). After 5 s of UART inactivity with no active call or GNSS session, the SIM868 drops from ~14 mA GSM idle to ~1 mA sleep while still receiving incoming calls (`RING` / `+CLIP`) and SMS (`+CMTI`).
+2. **`WakingAtatClient` (`pico/app/src/main.rs`):** Wraps `atat::asynch::Client` and tracks `last_activity`. Whenever >= 4 s has elapsed since the previous command completed, it writes a wake pulse (`AT\r`), waits 150 ms (> 100 ms per SIM800 AT Manual §6.2.20), and confirms synchronization with a short `AtWake` (`AT`, 250 ms timeout) before issuing the real command. Chained commands like `AT+CMGS` -> `AtSMSData` run < 50 ms apart and never inject wake bytes.
+3. **Low-power RP2040 / RP2350 clock tree & VBUS-gated USB:** `PLL_SYS` and `ROSC` are never used (both stay powered off). `clk_ref`, `clk_peri` (UART0 115200 baud, 0.08% error), `clk_adc`, and `clk_rtc` (RP2040 `XOSC / 256 = 46875 Hz`) / `AonTimer` (RP2350) all run directly from the 12 MHz `XOSC` crystal. When `PIN_24` (VBUS) is low (booted on battery or after car ignition turns off USB power), `usb_power_task` puts `USBCTRL` in reset, disables `clk_usb`, glitchlessly switches `clk_sys` to 12 MHz `XOSC`, and powers down `PLL_USB`. When VBUS is high, `PLL_USB` (48 MHz) powers up for USB CDC logging.
+4. **Hardware sleep clock gating & on-demand ADC:** Unused peripherals (`I2C0/1`, `SPI0/1`, `PWM`, `PIO0/1[/2]`, `UART1`, `JTAG`, `HSTX`) are held in reset. `CLOCKS.sleep_en0/1` and `SCB.SCR.SLEEPDEEP` gate unused clocks during `WFE` idle while keeping `UART0`, `TIMER`/`TICKS`, `WATCHDOG`, `RTC`/`POWMAN`, `IO`/`PADS` (VBUS IRQ), `DMA`, `SRAM`, `XIP`, and `XOSC` active. Diagnostic ADC / temperature readings are performed on demand in blocking mode (`read_diagnostics`) and dropped immediately so the ADC and temperature sensor bias stay powered off while idle.
+
+### Estimated Power Budget (Battery Mode, Default 15 min / 60 s GPS Poll)
+
+| Component / Mode | Current Draw | Why |
+| :--- | ---: | :--- |
+| **Raspberry Pi Pico** (RP2040 / RP2350, idle) | ~2–4 mA | Runs directly off 12 MHz `XOSC` (`PLL_SYS`, `PLL_USB`, `ROSC`, and `USBCTRL` off), unused peripherals held in reset, `SLEEP_EN0/1` + `SLEEPDEEP` active during `WFE`, ADC & temp sensor powered off between reads. *(Before optimization: ~18–25 mA at 125/150 MHz with PLLs + USB + ADC active.)* |
+| **SIM868 GSM** (sleep, registered) | ~1.0–1.5 mA | `AT+CSCLK=2` automatic slow-clock sleep engages after 5 s of UART inactivity (SIM868 datasheet Table 41: 0.86–1.42 mA depending on carrier `BS-PA-MFRMS` paging cycle) while still receiving calls and SMS. *(Before optimization: ~14–20 mA in awake GSM idle.)* |
+| **Waveshare Pico-SIM868 board** | ~1–2 mA | Onboard power-path/charger quiescent current, level shifters, and periodic `NET` LED blinks. |
+| **GNSS + active GPS antenna** (15 min duty-cycled) | +~1–3 mA avg<br>*(+~40–50 mA during poll)* | `AT+CGNSPWR=1` draws ~25–31 mA (SIM868 GNSS) + ~10–15 mA (active 2.7–5.0 V GPS puck LNA) + ~5 mA (active MCU + status LED) until first live fix (~15–25 s outdoors -> ~1 mA avg; 60 s max timeout indoors/garage -> ~3 mA avg over 900 s). |
+| **SMS / Voice call** (occasional) | ~0.3 mAh / SMS<br>*(~160–235 mA call, 2 A Tx peak)* | Brief GSM transmit bursts during alert SMS or 5-minute monitoring calls; negligible on idle standby. |
+| **Total average (battery idle + 15 min service)** | **~6–9 mA** | **~2.5–3.5 days** on the stock 600 mAh LiPo (~500–540 mAh usable before SIM868 3.0 V burst-sag cutoff), or **~8–12 days** on a 2000–2100 mAh cell. |
 
 ## Persistent Storage (`store.rs` & `FlashStore`)
 
@@ -103,12 +121,13 @@ Instead of `defmt-rtt`, the binary provides its own `#[defmt::global_logger]` th
 
 ## Boot Sequence & Clock Synchronization
 
-1. **USB & Watchdog:** Initializes `embassy-rp`, spawns USB CDC logger tasks (so `/dev/ttyACM0` enumerates during the 2 s startup delay), logs reset reason, and starts the 6 s watchdog.
+1. **Low-Power Clocks, VBUS-Gated USB & Watchdog:** Initializes `embassy-rp` on the 12 MHz `XOSC` clock tree (`PLL_SYS` and `ROSC` off), puts unused peripherals into reset, configures `SLEEP_EN0/1` + `SLEEPDEEP`, spawns `usb_power_task` on `PIN_24` (waiting 2 s for USB enumeration only when booted with VBUS present), logs reset reason, and starts the 6 s watchdog.
 2. **Modem network init (`network::init`):**
    - Probes `AT` (calling `GP14` `PWRKEY` power-on only if unresponsive — keeping an already-running SIM868 alive across warm Pico reboots).
-   - Disables echo (`ATE0`), locks `115200` baud (`AT+IPR=115200`), ensures full RF (`AT+CFUN=1`), checks `AT+CSCLK?`.
+   - Disables echo (`ATE0`), locks `115200` baud (`AT+IPR=115200`), and ensures full RF (`AT+CFUN=1`).
    - Checks `AT+CLTS?`; if `0`, enables `AT+CLTS=1` and persists it to SIM868 NVRAM once via `AT&W` so future cold boots sync the modem RTC from GSM NITZ broadcasts on registration.
    - Waits for `AT+CPIN?` (`READY`) and voice/SMS registration (`AT+CREG?` = `1` home or `5` roaming).
+   - Checks `AT+CSCLK?`; if not `2`, enables `AT+CSCLK=2` (automatic slow-clock sleep after 5 s UART inactivity).
 3. **Call & SMS init:** Configures `AT+CLIP=1`, audio channel/mic gain/bias (`call::init`), UCS2 text-mode SMS (`AT+CMGF=1`, `AT+CSCS="UCS2"`, `AT+CNMI=...`), and prunes old SIM SMS messages above `keep_n_sms`.
 4. **Instant RTC sync (`Service::init`):** Reads `AT+CCLK?` from the SIM868 (~10 ms). If valid (`>= 2024-01-01T00:00:00Z`), sets `BoardClock`. Otherwise RTC sync is deferred without blocking boot — keeping `bootcall` latency low indoors — and automatically syncs on the first subsequent GPS fix (which also writes back to `AT+CCLK` for warm-reboot persistence) or incoming unread SMS (using the carrier SMSC timestamp).
 5. **Optional `bootcall`:** If `call_after_boot` is enabled and `phone_number` is non-empty, dials the paired number (with a 5-minute active-call timeout).
