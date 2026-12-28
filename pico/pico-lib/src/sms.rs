@@ -9,7 +9,7 @@ use defmt::info;
 
 use crate::at::NoResponse;
 use crate::hexstr::UCS2HexString;
-use crate::utils::send_command_logged;
+use crate::utils::{send_command_logged, send_command_logged_retry};
 
 // 4.2.1 AT+CMGD Delete SMS Message
 // AT+CMGD=<index>[,<delflag>]
@@ -87,7 +87,7 @@ pub struct PreferredSmsStorageResponse {
 // 4.2.2 AT+CMGF Select SMS Message Format
 // AT+CMGF=[<mode>]
 #[derive(Clone, Debug, Format, AtatCmd)]
-#[at_cmd("+CMGF", NoResponse)]
+#[at_cmd("+CMGF", NoResponse, timeout_ms = 5000)]
 pub struct AtSelectSMSMessageFormatWrite {
     pub mode: MessageMode,
 }
@@ -148,7 +148,7 @@ impl<'a> AtatCmd for AtSMSData {
 // 4.2.15 AT+CSMP Set SMS Text Mode Parameters
 // AT+CSMP=<fo>,<vp>,<pid>,<dcs>
 #[derive(Clone, Debug, Format, AtatCmd)]
-#[at_cmd("+CSMP", NoResponse)]
+#[at_cmd("+CSMP", NoResponse, timeout_ms = 5000)]
 pub struct AtSetSmsTextModeParamsWrite {
     pub fo: u8,
     pub vp: u8,
@@ -242,7 +242,7 @@ impl core::str::FromStr for SmsStat {
 // 4.2.8 AT+CNMI New SMS Message Indications
 // AT+CNMI=<mode>[,<mt>[,<bm>[,<ds>[,<bfr>]]]]
 #[derive(Clone, Debug, Format, AtatCmd)]
-#[at_cmd("+CNMI", NoResponse)]
+#[at_cmd("+CNMI", NoResponse, timeout_ms = 5000)]
 pub struct AtNewSMSMessageIndicationsWrite {
     pub mode: SMSIndicationsMode,
     pub mt: Option<MtMode>,
@@ -295,10 +295,12 @@ pub struct NewMessageIndicationUrc {
 // The character set affects transmission and reception of SMS and SMS Cell Broadcast messages,
 // the entry and display of phone book entries text field and SIM Application Toolkit alpha strings.
 #[derive(Clone, Debug, Format, AtatCmd)]
-#[at_cmd("+CSCS", NoResponse)]
+#[at_cmd("+CSCS", NoResponse, timeout_ms = 5000)]
 pub struct AtSelectTECharsetWrite {
     pub chset: String<30>, // "GSM" 7-bit, "UCS2", "IRA", "HEX", "PCCP", "PCDN", "8859-1"
 }
+
+const SMS_INIT_RETRIES: u8 = 3;
 
 pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
     client: &mut T,
@@ -307,19 +309,20 @@ pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
     // PDU mode might make more sense, currently UCS2 + Text mod is assumed.
     // http://rfc.nop.hu/sms/default.htm
     // https://en.wikipedia.org/wiki/GSM_03.40
-    send_command_logged(
+    send_command_logged_retry(
         client,
         &AtSelectSMSMessageFormatWrite {
             mode: MessageMode::Text,
         },
         "AtSelectSMSMessageFormatWrite",
+        SMS_INIT_RETRIES,
     )
     .await
     .ok();
 
     // Ensure default GSM 7-bit Data Coding Scheme (dcs = 0) so outgoing text-mode SMS
     // support the full 160-character single-SMS limit.
-    send_command_logged(
+    send_command_logged_retry(
         client,
         &AtSetSmsTextModeParamsWrite {
             fo: 17,
@@ -328,23 +331,25 @@ pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
             dcs: 0,
         },
         "AtSetSmsTextModeParamsWrite",
+        SMS_INIT_RETRIES,
     )
     .await
     .ok();
 
-    send_command_logged(
+    send_command_logged_retry(
         client,
         &AtSelectTECharsetWrite {
             chset: String::try_from("UCS2").unwrap(),
         },
         "AtSelectTECharsetWrite",
+        SMS_INIT_RETRIES,
     )
     .await
     .ok();
 
     // Use combined SIM + phone storage ("MT") so AT+CPMS?, AT+CMGR, and AT+CMGD
     // account for both SM and ME slots instead of leaving ME overflow unpruned.
-    send_command_logged(
+    send_command_logged_retry(
         client,
         &AtPreferredSmsStorageWrite {
             mem1: String::try_from("MT").unwrap(),
@@ -352,11 +357,12 @@ pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
             mem3: String::try_from("MT").unwrap(),
         },
         "AtPreferredSmsStorageWrite",
+        SMS_INIT_RETRIES,
     )
     .await
     .ok();
 
-    send_command_logged(
+    send_command_logged_retry(
         client,
         &AtNewSMSMessageIndicationsWrite {
             mode: SMSIndicationsMode::BufferUCRInTA,
@@ -366,6 +372,7 @@ pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
             bfr: Some(BFRMode::TAFlushedToTE),
         },
         "AtNewSMSMessageIndicationsWrite",
+        SMS_INIT_RETRIES,
     )
     .await
     .ok();
@@ -727,6 +734,23 @@ mod tests {
             client.sent_commands.get(3).unwrap()
         );
         assert_eq!("AT+CNMI=2,1,0,0,0\r", client.sent_commands.get(4).unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_sms_init_retries_on_transient_timeout() {
+        let mut client = crate::at::tests::ClientMock::default();
+        client.results.push_back(Ok(b"")); // AT+CMGF=1
+        client.results.push_back(Err(atat::InternalError::Timeout)); // AT+CSMP attempt 1
+        client.results.push_back(Ok(b"")); // AT+CSMP attempt 2
+        client.results.push_back(Ok(b"")); // AT+CSCS="UCS2"
+        client.results.push_back(Ok(b"+CPMS: 0,70,0,70,0,70\r\n")); // AT+CPMS="MT"...
+        client.results.push_back(Ok(b"")); // AT+CNMI
+
+        let mut pico = crate::at::tests::PicoMock::default();
+        init(&mut client, &mut pico).await;
+        assert_eq!(6, client.sent_commands.len());
+        assert_eq!("AT+CSMP=17,167,0,0\r", client.sent_commands[1]);
+        assert_eq!("AT+CSMP=17,167,0,0\r", client.sent_commands[2]);
     }
 
     #[tokio::test]
