@@ -21,12 +21,7 @@ use embassy_rp::adc::{Adc, Channel, Config as AdcConfig};
 #[cfg(feature = "rp2350")]
 use embassy_rp::aon_timer::{AonTimer, Config as AonTimerConfig, DateTime, DayOfWeek};
 use embassy_rp::bind_interrupts;
-use embassy_rp::clocks::{
-    AdcClkConfig, AdcClkSrc, ClockConfig, CoreVoltage, PeriClkSrc, PllConfig, RefClkConfig,
-    RefClkSrc, SysClkConfig, SysClkSrc, UsbClkConfig, UsbClkSrc, XoscConfig,
-};
-#[cfg(feature = "rp2040")]
-use embassy_rp::clocks::{RtcClkConfig, RtcClkSrc};
+use embassy_rp::clocks::{ClockConfig, PeriClkSrc, SysClkConfig, SysClkSrc};
 use embassy_rp::config::Config as RpConfig;
 use embassy_rp::flash::{Async as FlashAsync, Flash};
 use embassy_rp::gpio::{Input, Level, Output, Pull};
@@ -123,9 +118,8 @@ async fn main(spawner: Spawner) {
     init_low_power_hardware();
 
     // PIN_24 is VBUS sense on both Raspberry Pi Pico (RP2040) and Pico 2 (RP2350).
-    // Only spin up PLL_USB + USB CDC-ACM while VBUS is present; when running on battery
-    // (or after the car ignition turns off USB power), PLL_USB and USBCTRL power down and
-    // the MCU runs directly off the 12 MHz XOSC crystal.
+    // Gate clk_usb + USBCTRL on VBUS presence so USB CDC-ACM only runs while USB power is
+    // connected, while clk_sys stays fixed at 48 MHz (PLL_USB) with PLL_SYS powered off.
     let vbus = Input::new(p.PIN_24, Pull::None);
     let booted_on_usb = vbus.is_high();
     if booted_on_usb {
@@ -626,67 +620,31 @@ impl<W: AsyncWrite, const INGRESS_BUF_SIZE: usize> AtatClient
 // Low-power clock & VBUS-gated USB management (RP2040 & RP2350)
 // ---------------------------------------------------------------------------
 
-/// Configures RP2040 / RP2350 without `PLL_SYS` and with `clk_ref`, `clk_peri`, `clk_adc`, and
-/// `clk_rtc` (RP2040) all sourced directly from the 12 MHz `XOSC` crystal.
+/// Configures RP2040 / RP2350 at 48 MHz from `PLL_USB` with `PLL_SYS` powered off, while
+/// keeping `ROSC` enabled (required by RP2040's watchdog/PSM reset path, which leaves `ROSC`
+/// untouched and would otherwise stall `clk_sys` at 0 Hz on any non-POR reset).
 ///
-/// This keeps UART0 (38400 baud, exact 0.000% divisor error), `embassy-time` (1 MHz tick), watchdog, ADC, and
-/// RTC / AonTimer completely invariant while `PLL_USB` and `clk_sys` (48 MHz <-> 12 MHz) toggle
-/// dynamically based on USB VBUS presence.
+/// `clk_sys` stays fixed at 48 MHz on both USB and battery (no runtime PLL or `clk_sys`
+/// switching), `clk_adc` stays at its 48 MHz spec frequency, and `clk_peri` runs from 12 MHz
+/// `XOSC` for exact 0.000% baud-rate error at 38400 baud.
 fn low_power_clock_config() -> RpConfig {
-    let mut clocks = ClockConfig::default();
-    clocks.rosc = None;
-    clocks.xosc = Some(XoscConfig {
-        hz: 12_000_000,
-        sys_pll: None,
-        usb_pll: Some(PllConfig {
-            refdiv: 1,
-            fbdiv: 120,
-            post_div1: 6,
-            post_div2: 5,
-        }),
-        delay_multiplier: 128,
-    });
-    clocks.ref_clk = RefClkConfig {
-        src: RefClkSrc::Xosc,
-        div: 1,
-    };
+    let mut clocks = ClockConfig::crystal(12_000_000);
+    if let Some(xosc) = clocks.xosc.as_mut() {
+        xosc.sys_pll = None;
+    }
     clocks.sys_clk = SysClkConfig {
-        src: SysClkSrc::Ref,
+        src: SysClkSrc::PllUsb,
         div_int: 1,
         div_frac: 0,
     };
     clocks.peri_clk_src = Some(PeriClkSrc::Xosc);
-    clocks.usb_clk = Some(UsbClkConfig {
-        src: UsbClkSrc::PllUsb,
-        div: 1,
-        phase: 0,
-    });
-    clocks.adc_clk = Some(AdcClkConfig {
-        src: AdcClkSrc::Xosc,
-        div: 1,
-        phase: 0,
-    });
-    #[cfg(feature = "rp2040")]
-    {
-        clocks.rtc_clk = Some(RtcClkConfig {
-            src: RtcClkSrc::Xosc,
-            div_int: 256,
-            div_frac: 0,
-            phase: 0,
-        });
-    }
-    clocks.core_voltage = CoreVoltage::V1_10;
     RpConfig::new(clocks)
 }
 
-/// Powers down the unused ring oscillator and holds unused peripherals in reset.
+/// Holds unused peripherals in reset (embassy_rp::clocks::init unresets all of them).
+/// Intentionally leaves `ROSC` enabled and `JTAG`/SWD untouched so watchdog resets and
+/// debug attach always work cleanly.
 fn init_low_power_hardware() {
-    // 1. Disable ROSC now that clk_ref and clk_sys run off XOSC.
-    pac::ROSC
-        .ctrl()
-        .write(|w| w.set_enable(pac::rosc::vals::Enable::DISABLE));
-
-    // 2. Put unused peripherals back into reset (embassy_rp::clocks::init unresets all of them).
     pac::RESETS.reset().modify(|w| {
         w.set_i2c0(true);
         w.set_i2c1(true);
@@ -696,7 +654,6 @@ fn init_low_power_hardware() {
         w.set_pio0(true);
         w.set_pio1(true);
         w.set_uart1(true);
-        w.set_jtag(true);
         #[cfg(feature = "rp2350")]
         {
             w.set_pio2(true);
@@ -705,11 +662,9 @@ fn init_low_power_hardware() {
     });
 }
 
-/// Switches `clk_sys` to 12 MHz `XOSC`, disables `clk_usb`, resets `USBCTRL`, and powers down
-/// `PLL_USB` for minimum battery current draw.
+/// Disables `clk_usb` and holds `USBCTRL` in reset while running on battery.
+/// `PLL_USB` and `clk_sys` remain fixed at 48 MHz (no runtime PLL power-cycling).
 fn enter_battery_clocks() {
-    use pac::clocks::vals::ClkSysCtrlSrc;
-
     logger::set_usb_active(false);
     embassy_rp::interrupt::USBCTRL_IRQ.disable();
     embassy_rp::interrupt::USBCTRL_IRQ.unpend();
@@ -717,83 +672,13 @@ fn enter_battery_clocks() {
     // Hold USB controller in reset and gate clk_usb.
     pac::RESETS.reset().modify(|w| w.set_usbctrl(true));
     pac::CLOCKS.clk_usb_ctrl().modify(|w| w.set_enable(false));
-
-    // Glitchlessly switch clk_sys back to CLK_REF (12 MHz XOSC).
-    let c = pac::CLOCKS;
-    c.clk_sys_ctrl()
-        .modify(|w| w.set_src(ClkSysCtrlSrc::CLK_REF));
-    #[cfg(feature = "rp2040")]
-    while c.clk_sys_selected().read() != (1 << ClkSysCtrlSrc::CLK_REF as u32) {}
-    #[cfg(feature = "rp2350")]
-    while c.clk_sys_selected().read()
-        != pac::clocks::regs::ClkSysSelected(1 << ClkSysCtrlSrc::CLK_REF as u32)
-    {}
-
-    // Power down PLL_USB completely.
-    pac::PLL_USB.pwr().write(|w| {
-        w.set_pd(true);
-        w.set_vcopd(true);
-        w.set_postdivpd(true);
-        w.set_dsmpd(true);
-    });
 }
 
-/// Powers up `PLL_USB` (48 MHz), switches `clk_sys` to 48 MHz, enables `clk_usb`, and brings
-/// `USBCTRL` out of reset for USB CDC-ACM logging.
+/// Enables `clk_usb` and releases `USBCTRL` from reset for USB CDC-ACM logging.
 fn enter_usb_clocks() {
-    use pac::clocks::vals::{ClkSysCtrlAuxsrc, ClkSysCtrlSrc, ClkUsbCtrlAuxsrc};
+    use pac::clocks::vals::ClkUsbCtrlAuxsrc;
 
-    // 1. Power up PLL_USB (12 MHz * 120 / (6 * 5) = 48 MHz) if currently powered down.
-    let pll = pac::PLL_USB;
-    if pll.pwr().read().pd() || !pll.cs().read().lock() {
-        pll.pwr().write(|w| {
-            w.set_pd(true);
-            w.set_vcopd(true);
-            w.set_postdivpd(true);
-            w.set_dsmpd(true);
-        });
-        cortex_m::asm::delay(10);
-        pll.cs().write(|w| w.set_refdiv(1));
-        pll.fbdiv_int().write(|w| w.set_fbdiv_int(120));
-        pll.pwr().write(|w| {
-            w.set_pd(false);
-            w.set_vcopd(false);
-            w.set_postdivpd(true);
-            w.set_dsmpd(true);
-        });
-        while !pll.cs().read().lock() {}
-        pll.prim().write(|w| {
-            w.set_postdiv1(6);
-            w.set_postdiv2(5);
-        });
-        pll.pwr().modify(|w| w.set_postdivpd(false));
-        cortex_m::asm::delay(100);
-    }
-
-    // 2. Glitchlessly switch clk_sys from CLK_REF -> PLL_USB (48 MHz).
-    // Per RP2040/RP2350 datasheet §2.15.2.1, AUXSRC must be changed in a separate write
-    // while SRC is still CLK_REF before switching SRC to CLKSRC_CLK_SYS_AUX.
     let c = pac::CLOCKS;
-    c.clk_sys_ctrl()
-        .modify(|w| w.set_src(ClkSysCtrlSrc::CLK_REF));
-    #[cfg(feature = "rp2040")]
-    while c.clk_sys_selected().read() != (1 << ClkSysCtrlSrc::CLK_REF as u32) {}
-    #[cfg(feature = "rp2350")]
-    while c.clk_sys_selected().read()
-        != pac::clocks::regs::ClkSysSelected(1 << ClkSysCtrlSrc::CLK_REF as u32)
-    {}
-    c.clk_sys_ctrl()
-        .modify(|w| w.set_auxsrc(ClkSysCtrlAuxsrc::CLKSRC_PLL_USB));
-    c.clk_sys_ctrl()
-        .modify(|w| w.set_src(ClkSysCtrlSrc::CLKSRC_CLK_SYS_AUX));
-    #[cfg(feature = "rp2040")]
-    while c.clk_sys_selected().read() != (1 << ClkSysCtrlSrc::CLKSRC_CLK_SYS_AUX as u32) {}
-    #[cfg(feature = "rp2350")]
-    while c.clk_sys_selected().read()
-        != pac::clocks::regs::ClkSysSelected(1 << ClkSysCtrlSrc::CLKSRC_CLK_SYS_AUX as u32)
-    {}
-
-    // 3. Enable clk_usb and release USBCTRL from reset.
     c.clk_usb_div().write(|w| w.set_int(1));
     c.clk_usb_ctrl().write(|w| {
         w.set_auxsrc(ClkUsbCtrlAuxsrc::CLKSRC_PLL_USB);
