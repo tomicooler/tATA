@@ -9,7 +9,6 @@ use defmt::info;
 
 use crate::at::NoResponse;
 use crate::hexstr::UCS2HexString;
-use crate::hexstr::encode_utf16_hex_string;
 use crate::utils::send_command_logged;
 
 // 4.2.1 AT+CMGD Delete SMS Message
@@ -75,14 +74,16 @@ pub enum MessageMode {
 
 // 4.2.5 AT+CMGS Send SMS Message
 // AT+CMGS=<da>[,[<toda>]]<CR>text is entered[ctrl-Z/ESC]
+// Sent with AT+CSCS="IRA" and GSM 7-bit DCS (AT+CSMP=17,167,0,0) so ASCII payloads fit up to 160 chars.
 #[derive(Clone, Debug, Format, AtatCmd)]
 #[at_cmd("+CMGS", NoResponse, timeout_ms = 5000)] // NoResponse == waiting for prompt ">"
 pub struct AtSMSSend {
-    pub number: UCS2HexString<30>,
+    pub number: String<30>,
 }
+
 #[derive(Clone, Debug)]
 pub struct AtSMSData {
-    pub message: UCS2HexString<160>,
+    pub message: String<160>,
 }
 
 impl<'a> AtatCmd for AtSMSData {
@@ -91,10 +92,7 @@ impl<'a> AtatCmd for AtSMSData {
     const MAX_TIMEOUT_MS: u32 = 60000;
 
     fn write(&self, buf: &mut [u8]) -> usize {
-        let Ok(v) = encode_utf16_hex_string::<640>(self.message.text.as_bytes()) else {
-            return 0;
-        };
-        let bytes = v.as_bytes();
+        let bytes = self.message.as_bytes();
         let ctrl_z = b"\x1a";
         let total = bytes.len() + ctrl_z.len();
         if buf.len() < total {
@@ -116,9 +114,20 @@ impl<'a> AtatCmd for AtSMSData {
                 let mr: i32 = s.parse().map_err(|_| atat::Error::Parse)?;
                 Ok(SMSDataResponse { mr })
             }
-            Err(_) => Err(atat::Error::Parse),
+            Err(e) => Err(e.into()),
         }
     }
+}
+
+// 4.2.15 AT+CSMP Set SMS Text Mode Parameters
+// AT+CSMP=<fo>,<vp>,<pid>,<dcs>
+#[derive(Clone, Debug, Format, AtatCmd)]
+#[at_cmd("+CSMP", NoResponse)]
+pub struct AtSetSmsTextModeParamsWrite {
+    pub fo: u8,
+    pub vp: u8,
+    pub pid: u8,
+    pub dcs: u8,
 }
 
 // +CMGS: <mr>
@@ -282,6 +291,21 @@ pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
     .await
     .ok();
 
+    // Ensure default GSM 7-bit Data Coding Scheme (dcs = 0) so outgoing text-mode SMS
+    // support the full 160-character single-SMS limit.
+    send_command_logged(
+        client,
+        &AtSetSmsTextModeParamsWrite {
+            fo: 17,
+            vp: 167,
+            pid: 0,
+            dcs: 0,
+        },
+        "AtSetSmsTextModeParamsWrite",
+    )
+    .await
+    .ok();
+
     send_command_logged(
         client,
         &AtSelectTECharsetWrite {
@@ -313,30 +337,49 @@ pub async fn send_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
     number: &String<30>,
     message: &String<160>,
 ) {
+    // Outgoing SMS are pure ASCII/GSM-7. Temporarily switch TE charset to IRA so SIM868
+    // accepts up to 160 chars (161 B on UART) instead of UCS2's 70-char / 4x-expanded limit,
+    // then unconditionally restore UCS2 so incoming AT+CMGR reading stays unchanged.
     if send_command_logged(
         client,
-        &AtSMSSend {
-            number: UCS2HexString {
-                text: number.clone(),
-                quoted: true,
-            },
+        &AtSelectTECharsetWrite {
+            chset: String::try_from("IRA").unwrap(),
         },
-        "AtSMSSend",
+        "AtSelectTECharsetWrite IRA",
     )
     .await
     .is_err()
     {
         return;
     }
+
+    if send_command_logged(
+        client,
+        &AtSMSSend {
+            number: number.clone(),
+        },
+        "AtSMSSend",
+    )
+    .await
+    .is_ok()
+    {
+        send_command_logged(
+            client,
+            &AtSMSData {
+                message: message.clone(),
+            },
+            "AtSMSData",
+        )
+        .await
+        .ok();
+    }
+
     send_command_logged(
         client,
-        &AtSMSData {
-            message: UCS2HexString {
-                text: message.clone(),
-                quoted: false,
-            },
+        &AtSelectTECharsetWrite {
+            chset: String::try_from("UCS2").unwrap(),
         },
-        "AtSMSData",
+        "AtSelectTECharsetWrite UCS2",
     )
     .await
     .ok();
@@ -479,15 +522,24 @@ mod tests {
         ),
         test_at_send_sms_1: (
             AtSMSSend {
-                number: UCS2HexString { text: String::try_from("+36301234567").unwrap(), quoted: true },
+                number: String::try_from("+36301234567").unwrap(),
             },
-            "AT+CMGS=\"002B00330036003300300031003200330034003500360037\"\r",
+            "AT+CMGS=\"+36301234567\"\r",
         ),
         test_at_send_sms_2: (
             AtSMSData {
-                message: UCS2HexString { text: String::try_from("this is the text message").unwrap(), quoted: false },
+                message: String::try_from("this is the text message").unwrap(),
             },
-            "00740068006900730020006900730020007400680065002000740065007800740020006D006500730073006100670065\x1a",
+            "this is the text message\x1a",
+        ),
+        test_at_set_sms_text_mode_params_write: (
+            AtSetSmsTextModeParamsWrite {
+                fo: 17,
+                vp: 167,
+                pid: 0,
+                dcs: 0,
+            },
+            "AT+CSMP=17,167,0,0\r",
         ),
         test_at_new_sms_message_indications_write: (
             AtNewSMSMessageIndicationsWrite {
@@ -538,15 +590,20 @@ mod tests {
     #[test]
     fn test_send_sms_response() {
         let cmd = AtSMSData {
-            message: UCS2HexString {
-                text: String::try_from("data").unwrap(),
-                quoted: false,
-            },
+            message: String::try_from("data").unwrap(),
         };
 
         assert_eq!(
             SMSDataResponse { mr: 13 },
             cmd.parse(Ok(b"+CMGS: 13")).unwrap(),
+        );
+        assert_eq!(
+            Err(atat::Error::Error),
+            cmd.parse(Err(atat::InternalError::Error)),
+        );
+        assert_eq!(
+            Err(atat::Error::Timeout),
+            cmd.parse(Err(atat::InternalError::Timeout)),
         );
     }
 
@@ -600,20 +657,24 @@ mod tests {
         client.results.push_back(Ok("".as_bytes()));
         client.results.push_back(Ok("".as_bytes()));
         client.results.push_back(Ok("".as_bytes()));
+        client.results.push_back(Ok("".as_bytes()));
 
         let mut pico = crate::at::tests::PicoMock::default();
         init(&mut client, &mut pico).await;
-        assert_eq!(3, client.sent_commands.len());
+        assert_eq!(4, client.sent_commands.len());
         assert_eq!("AT+CMGF=1\r", client.sent_commands.get(0).unwrap());
-        assert_eq!("AT+CSCS=\"UCS2\"\r", client.sent_commands.get(1).unwrap());
-        assert_eq!("AT+CNMI=2,1,0,0,0\r", client.sent_commands.get(2).unwrap());
+        assert_eq!("AT+CSMP=17,167,0,0\r", client.sent_commands.get(1).unwrap());
+        assert_eq!("AT+CSCS=\"UCS2\"\r", client.sent_commands.get(2).unwrap());
+        assert_eq!("AT+CNMI=2,1,0,0,0\r", client.sent_commands.get(3).unwrap());
     }
 
     #[tokio::test]
     async fn test_send_sms() {
         let mut client = crate::at::tests::ClientMock::default();
         client.results.push_back(Ok(b""));
+        client.results.push_back(Ok(b""));
         client.results.push_back(Ok("+CMGS: 1".as_bytes()));
+        client.results.push_back(Ok(b""));
 
         let mut pico = crate::at::tests::PicoMock::default();
         send_sms(
@@ -623,21 +684,25 @@ mod tests {
             &String::try_from("this is the text message").unwrap(),
         )
         .await;
-        assert_eq!(2, client.sent_commands.len());
+        assert_eq!(4, client.sent_commands.len());
+        assert_eq!("AT+CSCS=\"IRA\"\r", client.sent_commands.get(0).unwrap());
         assert_eq!(
-            "AT+CMGS=\"002B00330036003300300031003200330034003500360037\"\r",
-            client.sent_commands.get(0).unwrap()
-        );
-        assert_eq!(
-            "00740068006900730020006900730020007400680065002000740065007800740020006D006500730073006100670065\x1a",
+            "AT+CMGS=\"+36301234567\"\r",
             client.sent_commands.get(1).unwrap()
         );
+        assert_eq!(
+            "this is the text message\x1a",
+            client.sent_commands.get(2).unwrap()
+        );
+        assert_eq!("AT+CSCS=\"UCS2\"\r", client.sent_commands.get(3).unwrap());
     }
 
     #[tokio::test]
-    async fn test_send_sms_aborts_data_when_cmgs_prompt_fails() {
+    async fn test_send_sms_aborts_data_and_restores_ucs2_when_cmgs_prompt_fails() {
         let mut client = crate::at::tests::ClientMock::default();
-        client.results.push_back(Err(atat::InternalError::Timeout));
+        client.results.push_back(Ok(b"")); // AT+CSCS="IRA"
+        client.results.push_back(Err(atat::InternalError::Timeout)); // AT+CMGS fails
+        client.results.push_back(Ok(b"")); // AT+CSCS="UCS2" restored
         let mut pico = crate::at::tests::PicoMock::default();
 
         send_sms(
@@ -647,8 +712,10 @@ mod tests {
             &String::<160>::try_from("$tATA/location/12345").unwrap(),
         )
         .await;
-        assert_eq!(1, client.sent_commands.len());
-        assert!(client.sent_commands[0].starts_with("AT+CMGS="));
+        assert_eq!(3, client.sent_commands.len());
+        assert_eq!("AT+CSCS=\"IRA\"\r", client.sent_commands[0]);
+        assert!(client.sent_commands[1].starts_with("AT+CMGS="));
+        assert_eq!("AT+CSCS=\"UCS2\"\r", client.sent_commands[2]);
     }
 
     #[tokio::test]

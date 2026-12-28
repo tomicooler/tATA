@@ -255,8 +255,8 @@ const FIVE_MINUTES_IN_MILLIS: u64 = 5 * 60 * 1_000;
 const TWENTY_FIVE_MINUTES_IN_MILLIS: u64 = 5 * FIVE_MINUTES_IN_MILLIS;
 const MINIMUM_PARK_LOCATION_ACCURACY_IN_METERS: f64 = 150.0;
 const MAX_PROTO_CELL_TOWERS: usize = 3;
-// Keeps UCS2-hex AtSMSData payloads (`len * 4 + 1`) <= 501 bytes (< 512 B SIM868 UART limit).
-const MAX_PROTO_SMS_CHARS: usize = 125;
+// Keeps GSM 7-bit (AT+CSCS="IRA") status SMS within the 160-character single-SMS limit.
+const MAX_PROTO_SMS_CHARS: usize = 160;
 
 impl Service {
     pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
@@ -852,7 +852,7 @@ impl Service {
             version: PROTOCOL_VERSION,
             payload: Some(Payload::Status(status.clone())),
         };
-        // Trim trailing neighbor cell towers if needed so the UCS2-hex SMS stays under 512 bytes.
+        // Trim trailing neighbor cell towers if needed so the encoded SMS fits in a single GSM-7 SMS.
         while encode_event(&event).len() > MAX_PROTO_SMS_CHARS && status.cell_towers.len() > 1 {
             status.cell_towers.pop();
             event.payload = Some(Payload::Status(status.clone()));
@@ -941,8 +941,10 @@ mod tests {
     }
 
     fn push_sms_ok(client: &mut ClientMock<'_>) {
-        client.results.push_back(Ok(b""));
-        client.results.push_back(Ok(b"+CMGS: 1"));
+        client.results.push_back(Ok(b"")); // AT+CSCS="IRA"
+        client.results.push_back(Ok(b"")); // AT+CMGS
+        client.results.push_back(Ok(b"+CMGS: 1")); // AtSMSData
+        client.results.push_back(Ok(b"")); // AT+CSCS="UCS2"
     }
 
     fn push_no_prune(client: &mut ClientMock<'_>) {
@@ -1018,13 +1020,8 @@ mod tests {
         assert!((service.status.battery - 0.20).abs() < 1e-6);
         assert_eq!(service.status.last_battery_alert, 1_767_271_200_000);
         assert_eq!(store.saved_statuses.len(), 2);
-        assert_eq!(client.sent_commands.len(), 3);
-        let expected_body: String<640> =
-            encode_utf16_hex_string(b"Battery alert 20.00 %!").unwrap();
-        assert_eq!(
-            client.sent_commands[2],
-            format!("{}\x1a", expected_body.as_str())
-        );
+        assert_eq!(client.sent_commands.len(), 5);
+        assert_eq!(client.sent_commands[3], "Battery alert 20.00 %!\x1a");
 
         // Second low-battery reading within 3 hours must not send another SMS.
         client.sent_commands.clear();
@@ -1173,11 +1170,7 @@ mod tests {
 
         let expected_reply = "phone:+36307654321\ndbg:off\npolls:180\nchecksecs:10800\nbat:off\nbootcall:off\nkeepsms:5\nservice:on";
         assert!(!expected_reply.contains("98765"));
-        let expected_hex: String<640> = encode_utf16_hex_string(expected_reply.as_bytes()).unwrap();
-        assert_eq!(
-            client.sent_commands[2],
-            format!("{}\x1a", expected_hex.as_str())
-        );
+        assert_eq!(client.sent_commands[3], format!("{expected_reply}\x1a"));
 
         // Old password must now be rejected.
         let bad = cmgr_response("REC UNREAD", "+36301234567", "$tATA/config/12345/dbg:on/");
@@ -1381,7 +1374,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_send_proto_status_caps_cell_towers_below_ucs2_limit() {
+    async fn test_send_proto_status_caps_cell_towers_within_single_sms() {
         use crate::protocol::decode_event;
 
         let mut service = test_service();
@@ -1409,17 +1402,18 @@ mod tests {
             .send_proto_status(&mut client, &mut pico, &to, EventType::Unspecified)
             .await;
 
-        assert_eq!(client.sent_commands.len(), 2);
-        // UCS2-hex body + Ctrl-Z must stay <= 512 bytes.
+        assert_eq!(client.sent_commands.len(), 4);
+        assert_eq!(client.sent_commands[0], "AT+CSCS=\"IRA\"\r");
+        assert_eq!(client.sent_commands[3], "AT+CSCS=\"UCS2\"\r");
+        // GSM-7 body + Ctrl-Z must stay <= 161 bytes (160 chars).
         assert!(
-            client.sent_commands[1].len() <= 512,
-            "AtSMSData len {} exceeds 512",
-            client.sent_commands[1].len()
+            client.sent_commands[2].len() <= MAX_PROTO_SMS_CHARS + 1,
+            "AtSMSData len {} exceeds {}",
+            client.sent_commands[2].len(),
+            MAX_PROTO_SMS_CHARS + 1
         );
-        let hex_body = client.sent_commands[1].strip_suffix('\x1a').unwrap();
-        let decoded_str: String<160> =
-            crate::hexstr::decode_utf16_hex_string(hex_body.as_bytes()).unwrap();
-        let event = decode_event(decoded_str.as_str()).unwrap();
+        let body = client.sent_commands[2].strip_suffix('\x1a').unwrap();
+        let event = decode_event(body).unwrap();
         let Some(Payload::Status(st)) = event.payload else {
             panic!("expected Status payload");
         };
