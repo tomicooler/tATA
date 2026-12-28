@@ -6,7 +6,7 @@ A compact, serviceable, automotive-ready 3D-printable enclosure for the **tATA**
 
 ## 1. Design Goals & Requirements
 
-1. **Compact & Clean** — Small footprint (`127.0 × 77.0 × 39.5 mm` assembled) with the tATA Android app logo (`tATA` + eye + sedan) cleanly engraved `0.60 mm` deep into the top face of the lid.
+1. **Compact & Clean** — Small footprint (`127.0 × 82.0 × 39.5 mm` assembled) with the tATA Android app logo (`tATA` + eye + sedan) cleanly engraved `0.60 mm` deep into the top face of the lid.
 2. **Only 3 Exterior Openings** — Exactly **1** rectangular opening for the glued Micro-USB-to-USB-C adapter and **2** circular Ø 7.3 mm bulkhead holes for the GSM and GPS SMA pigtails. **No** acoustic vents for the speaker or microphone.
 3. **Zero-Stress Cable Routing** — Clear sideways exit zones on both long edges of the SIM868 end for the GSM, BT, and GNSS u.FL coax cables, plus an unobstructed central channel underneath the SIM868 (between the untrimmed header pins) for the speaker and battery wires.
 4. **Full Serviceability Without Unplugging** — Removing the top lid gives direct access to:
@@ -14,7 +14,7 @@ A compact, serviceable, automotive-ready 3D-printable enclosure for the **tATA**
    - **VBAT / USB** slide switch (in an open `18.0 mm` front service bay directly below the USB-C adapter)
    - **Nano-SIM slot** (slide the Pico+SIM868 stack `~8 mm` rearward along its guide posts to unplug from the glued Micro-USB adapter and lift straight out)
 5. **90° GSM Antenna Alignment** — GSM SMA bulkhead is placed near the rear of the `-Y` long side wall so the external GSM antenna folds 90° flat along the side of the case without colliding with the GPS SMA jack, the USB-C plug, or the removable lid.
-6. **Future-Proof Battery Bay** — Dedicated `68.4 × 31.4 × 33.5 mm` battery bay fits the current `52 × 15 × 8 mm` (600 mAh) LiPo with a removable drop-in spacer, and accommodates future upgrades up to ~2500 mAh LiPo pouches or a single 18650 cell.
+6. **Future-Proof Battery Bay** — Dedicated `68.4 × 36.4 × 33.5 mm` battery bay fits the current `52 × 15 × 8 mm` (600 mAh) LiPo with a removable drop-in spacer, and lays a **103450** (`~52–54 × 34.5 × 10.5 mm`, 2000–2100 mAh) LiPo pouch flat with clearance (as well as up to ~3000 mAh pouches or a single 18650 cell).
 7. **100% Support-Free FDM Printing** — Every wall, gusset, clip, boss, and countersink prints flat with zero support material.
 
 ---
@@ -30,8 +30,8 @@ Dimensions verified against the hardware photos (`case/pico-sim868-dimensions.jp
 | **Raspberry Pi Pico + Waveshare Pico-SIM868** | `76.15 × 24.00 × 30.0 mm` | — | Official Waveshare PCB is `76.15 × 24.00 mm` (measured `~7.4 × 2.4 × 3.0 cm` with untrimmed long header pins). Header row pitch `17.76 mm` (`~14 mm` clear under-board cable tunnel). |
 | **Micro-USB (M) → USB-C (F) Adapter** | `27.0 × 11.0 × 6.0 mm` | — | `~6 mm` male tip plugs into Pico; `~21 mm` body extends forward through `-X` wall (`0.5 mm` proud outside) and is glued into a gusseted internal cradle. |
 | **LiPo Battery (current)** | `52.0 × 15.0 × 8.0 mm` | `65 mm` | 600 mAh cell. Short cable exits SIM868 Battery JST (`-Y` edge), runs down between pins, and enters the `+Y` battery bay. Held snugly by optional drop-in spacer. |
-| **LiPo / Li-Ion Battery (upgrade space)** | up to `68 × 31 × 33 mm` | — | Remove drop-in spacer to fit 1000–2500 mAh pouch cells or an 18650 cell. |
-| **Enclosed Speaker** | `30.0 × 20.0 × 7.0 mm` | `160 mm` | Placed flat in the front-right pocket (`21.0 × 31.4 mm`), rotated so `30 mm` spans Y. Excess cable tucks above speaker or under SIM868. |
+| **LiPo / Li-Ion Battery (upgrade space)** | up to `68 × 36 × 31 mm` | `≥ 50 mm` | Remove drop-in spacer to fit a **103450** (2000–2100 mAh, `~52–54 × 34.5 × 10.5 mm`) flat, other 1000–3000 mAh pouch cells, or an 18650 cell. Short `50 mm` cables route directly behind the rear alignment post (`x_in ≈ 70–80 mm`). |
+| **Enclosed Speaker** | `30.0 × 20.0 × 7.0 mm` | `160 mm` | Placed flat in the front-right pocket (`21.0 × 36.4 mm`), rotated so `30 mm` spans Y. Excess cable tucks above speaker or under SIM868. |
 | **Bluetooth Antenna** | `Ø 5.0 × 59.0 mm` | `135 mm` | Cylindrical heat-shrink body + thin wire whip. Clips into dedicated floor channel along `-Y` plastic wall for clean RF separation from battery and SIM868 shield. |
 | **GSM SMA Female Bulkhead Pigtail** | `Ø 7.0 mm` barrel (`1/4"-36` SMA) | `140 mm` | Mounts in `-Y` side wall near `+X` corner (`2.5 mm` wall thickness for full nut engagement). |
 | **GPS SMA Female Bulkhead Pigtail** | `Ø 7.0 mm` barrel (`1/4"-36` SMA) | `140 mm` | Mounts in `+X` rear wall near `+Y` side (`2.5 mm` wall thickness for full nut engagement). |
@@ -50,24 +50,24 @@ Dimensions verified against the hardware photos (`case/pico-sim868-dimensions.jp
 Origin `(0, 0, 0)` is at the **outer bottom-front-left** corner of the assembled enclosure:
 
 - **`X` (Length, `0 .. 127.0 mm`)**: `-X` (`x = 0`) is the **USB-C end**; `+X` (`x = 127.0`) is the **SIM868 / GPS SMA end**.
-- **`Y` (Width, `0 .. 77.0 mm`)**: `-Y` (`y = 0`) is the **BT / GSM side**; `+Y` (`y = 77.0`) is the **Speaker / Battery / GNSS side**.
+- **`Y` (Width, `0 .. 82.0 mm`)**: `-Y` (`y = 0`) is the **BT / GSM side**; `+Y` (`y = 82.0`) is the **Speaker / Battery / GNSS side**.
 - **`Z` (Height, `0 .. 39.5 mm`)**: `z = 0` is the **outer floor bottom**; `z = 36.5` is the **bottom shell rim**; `z = 39.5` is the **lid top face**.
 
 > Internal coordinates `(x_in, y_in, z_in)` are offset by wall/floor thickness `t = 2.5 mm`:
-> `x_in = x - 2.5` (`0 .. 122.0`), `y_in = y - 2.5` (`0 .. 72.0`), `z_in = z - 2.5` (`0 .. 34.0`).
+> `x_in = x - 2.5` (`0 .. 122.0`), `y_in = y - 2.5` (`0 .. 77.0`), `z_in = z - 2.5` (`0 .. 34.0`).
 
 ### Key Dimensions Summary
 
 | Parameter | Value | Notes |
 |---|---|---|
-| **External Envelope (L × W × H)** | `127.0 × 77.0 × 39.5 mm` | Bottom shell `36.5 mm` + Lid `3.0 mm` |
-| **Internal Cavity (L × W × H)** | `122.0 × 72.0 × 34.0 mm` | Fits `30 mm` Pico+SIM868 stack with `4.0 mm` margin |
+| **External Envelope (L × W × H)** | `127.0 × 82.0 × 39.5 mm` | Bottom shell `36.5 mm` + Lid `3.0 mm` |
+| **Internal Cavity (L × W × H)** | `122.0 × 77.0 × 34.0 mm` | Fits `30 mm` Pico+SIM868 stack with `4.0 mm` margin |
 | **Wall & Floor Thickness** | `2.5 mm` | Fits standard SMA bulkhead lock washer + nut (`≤ 3.0 mm`) |
 | **Lid Top Plate Thickness** | `3.0 mm` | Supports flush 45° M3 countersinks (`1.7 mm` seat) and `0.60 mm` engraved tATA logo (`2.40 mm` solid remaining) |
-| **Lid Engraved Logo** | `68.0 × 50.2 mm`, `0.60 mm` deep | Vectorized from `app/tataicons/logo-watcher-sms-512x512.png`, centered at `(63.5, 38.5)` (3 layers @ `0.20 mm`) |
+| **Lid Engraved Logo** | `68.0 × 50.2 mm`, `0.60 mm` deep | Vectorized from `app/tataicons/logo-watcher-sms-512x512.png`, centered at `(63.5, 41.0)` (3 layers @ `0.20 mm`) |
 | **Lid Alignment Lip** | `1.8 mm` wide × `2.5 mm` deep | `0.25 mm` per-side clearance; keyed gap over USB-C cradle |
 | **Outer Corner Fillet Radius** | `4.0 mm` | Smooth vertical corners |
-| **Corner Screw Bosses (×4)** | `7.5 × 7.5 mm`, `Ø 2.8 mm × 14 mm` pilot | Centers at `(6.25, 6.25)`, `(120.75, 6.25)`, `(6.25, 70.75)`, `(120.75, 70.75)` |
+| **Corner Screw Bosses (×4)** | `7.5 × 7.5 mm`, `Ø 2.8 mm × 14 mm` pilot | Centers at `(6.25, 6.25)`, `(120.75, 6.25)`, `(6.25, 75.75)`, `(120.75, 75.75)` |
 
 ---
 
@@ -77,11 +77,11 @@ Origin `(0, 0, 0)` is at the **outer bottom-front-left** corner of the assembled
 
 ```text
                     x_in = 0        18       31.6              68      94.5  100      122 (mm)
-                  +-----------------------------------------------------------------------+ y_in = 72
+                  +-----------------------------------------------------------------------+ y_in = 77
                   |[M3]   |       |                                            |     [M3] |
                   |       |SPEAKER|         EXPANDABLE BATTERY BAY             |          |
-                  |  gap  |21x31mm|           68.4 x 31.4 x 33.5 mm            |  GNSS    |
-                  |       |flat   |  (Current 52x15x8 LiPo + drop-in spacer)   |  coax   [O] GPS SMA
+                  |  gap  |21x36mm|           68.4 x 36.4 x 33.5 mm            |  GNSS    |
+                  |       |flat   |  (103450 flat, or 52x15x8 + drop-in spacer)|  coax   [O] GPS SMA
                   |       |7mm H  |                                            |  loop    |  (y_in=48)
                   +-------+---   -+--------------------------------------------+          | y_in = 40.6
                   |  open  |  P  |          |  P  |                            |          | y_in = 39.0
@@ -161,12 +161,13 @@ flowchart LR
   - Completely open behind `x_in = 68 mm` so all three u.FL plugs have full sideways bend clearance.
 - **Bluetooth Antenna Channel (`y_in = 0 .. 12.4 mm`)**:
   - Two floor-mounted retaining walls (`x_in = 22..28` and `56..62`, `y_in = 5.4..7.0`, `H = 7.0 mm`) form a `5.4 mm` wide cradle against the `-Y` wall for the `Ø 5.0 × 59.0 mm` BT antenna (`x_in = 12..71 mm`), leaving a `5.4 mm` parallel coax routing lane.
-- **Speaker Pocket (`x_in = 9.1 .. 30.0 mm`, `y_in = 40.6 .. 72.0 mm`)**:
-  - Bounded by a front stop rib (`x_in = 7.5..9.1`, `y_in = 46..63`, `H = 8 mm`) and a battery divider wall (`x_in = 30.0..31.6`, `y_in = 46..72`, `H = 14 mm`), with a `5.4 mm` wire notch at `y_in = 40.6..46.0`.
-- **Expandable Battery Bay (`x_in = 31.6 .. 100.0 mm`, `y_in = 40.6 .. 72.0 mm`)**:
-  - `68.4 × 31.4 × 33.5 mm` usable volume.
-  - Rear stop wall at `x_in = 100.0..101.6`, `y_in = 46..72`, `H = 16 mm` prevents the battery from shifting into the GPS SMA bulkhead, while leaving a `5.4 mm` GNSS cable notch at `y_in = 40.6..46.0`.
-  - **Drop-In Spacer (`tata_case_battery_spacer.stl`)**: Removable `8.5 mm` tall L-shaped filler placed against the front-outer walls of the battery bay, narrowing the active pocket to `53.6 × 16.0 mm` at the rear-inner corner (`x_in = 46..100, y_in = 41..57`, right next to the SIM868 Battery JST exit so the short `65 mm` battery cable never crosses the spacer). Lift it out when upgrading to a larger battery.
+- **Speaker Pocket (`x_in = 9.1 .. 30.0 mm`, `y_in = 40.6 .. 77.0 mm`)**:
+  - Bounded by a front stop rib (`x_in = 7.5..9.1`, `y_in = 46..68`, `H = 8 mm`) and a battery divider wall (`x_in = 30.0..31.6`, `y_in = 46..77`, `H = 14 mm`), with a `5.4 mm` wire notch at `y_in = 40.6..46.0`.
+- **Expandable Battery Bay (`x_in = 31.6 .. 100.0 mm`, `y_in = 40.6 .. 77.0 mm`)**:
+  - `68.4 × 36.4 × 33.5 mm` usable volume (`68.4 × 34.35 mm` above `z_in = 31.5 mm` inside the `+Y` lid lip).
+  - Fits a **103450** LiPo (`~52–54 × 34.0–34.5 × 10.0–10.5 mm`, 2000–2100 mAh) **flat** on the floor with `~2 mm` width clearance, `~14 mm` length clearance for PCM/cable bend, and `> 20 mm` vertical clearance below the lid lip.
+  - Rear stop wall at `x_in = 100.0..101.6`, `y_in = 46..77`, `H = 16 mm` prevents the battery from shifting into the GPS SMA bulkhead, while leaving a `5.4 mm` GNSS cable notch at `y_in = 40.6..46.0`.
+  - **Drop-In Spacer (`tata_case_battery_spacer.stl`)**: Removable `8.5 mm` tall L-shaped filler (`67.6 × 35.6 × 8.5 mm`) placed against the front-outer walls of the battery bay, narrowing the active pocket to `53.6 × 16.0 mm` at the rear-inner corner (`x_in = 46..100, y_in = 41..57`, right next to the SIM868 Battery JST exit so the short `65 mm` battery cable never crosses the spacer). Lift it out when upgrading to a `103450` or other larger battery.
 
 ---
 
@@ -225,7 +226,7 @@ flowchart LR
    - Press the **Bluetooth antenna** (`Ø 5 × 59 mm`) into the `-Y` wall cradle (`x_in = 12..71 mm`), wire whip pointing toward `-X`.
    - Route the **speaker** and **battery** wires through the under-board pin tunnel and out through the central `+Y` gap (`x_in = 32..58 mm`).
    - Place the **speaker** flat in the front-right pocket (`x_in = 9..30 mm`); coil slack cable neatly on top.
-   - Drop in `tata_case_battery_spacer.stl` (for the 600 mAh cell) and place the **battery** snugly in the rear-right pocket (use a small piece of double-sided foam tape to stop rattle).
+   - Drop in `tata_case_battery_spacer.stl` (for the 600 mAh cell) or omit it for a **103450** (laid flat with its cable end toward the rear-inner corner `x_in ≈ 70–85 mm`, routing directly behind the rear alignment post so even a `50 mm` cable reaches the SIM868 Battery JST with slack), and secure with a small piece of double-sided foam tape to stop rattle.
 5. **Verify Controls & Close Lid**
    - Confirm you can toggle the **VBAT / USB** switch in the front bay and press **BOOTSEL** on top of the Pico.
    - Optional: stick a small `3 mm` EVA foam bumper on the underside of the lid above the Pico USB/chip area (avoiding BOOTSEL).

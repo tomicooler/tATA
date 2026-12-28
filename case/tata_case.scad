@@ -19,11 +19,11 @@ lid_t     = 3.0;
 r_out     = 4.0;
 
 x_in      = 122.0;
-y_in      = 72.0;
+y_in      = 77.0;
 z_in      = 34.0;
 
 x_out     = x_in + 2 * wall; // 127.0
-y_out     = y_in + 2 * wall; // 77.0
+y_out     = y_in + 2 * wall; // 82.0
 z_out     = z_in + floor_t;  // 36.5
 
 // --- Corner Screw Bosses (M3) ---
@@ -148,15 +148,15 @@ module case_bottom() {
 
     // Speaker front stop rib (starts flush with front-right boss x_in = 7.5)
     translate([wall + 7.5, wall + 46.0, floor_t])
-        cube([1.6, 17.0, 8.0]);
+        cube([1.6, 22.0, 8.0]);
 
     // Speaker / Battery divider wall (5.4 mm wire notch at y_in = 40.6..46.0)
     translate([wall + 30.0, wall + 46.0, floor_t])
-        cube([1.6, 26.0, 14.0]);
+        cube([1.6, 31.0, 14.0]);
 
     // Rear Battery stop wall (5.4 mm GNSS cable notch at y_in = 40.6..46.0)
     translate([wall + 100.0, wall + 46.0, floor_t])
-        cube([1.6, 26.0, 16.0]);
+        cube([1.6, 31.0, 16.0]);
 }
 
 // =============================================================================
@@ -194,9 +194,9 @@ module case_lid_upright() {
                 cylinder(d1 = lid_hole_d, d2 = lid_cs_d, h = lid_cs_h + 0.01);
         }
 
-        // Engraved tATA logo on top face (68.0 x 50.2 mm, 0.60 mm deep)
+        // Engraved tATA logo on top face (68.0 x 50.2 mm, 0.60 mm deep, centered at 63.5, 41.0)
         if (logo_depth > 0) {
-            translate([0, 0, lid_t - logo_depth])
+            translate([0, 2.5, lid_t - logo_depth])
                 linear_extrude(height = logo_depth + 0.1)
                     tata_logo_2d();
         }
@@ -259,10 +259,10 @@ module case_lid_print() {
 // 3. Optional Drop-In Battery Spacer (for current 52 x 15 x 8 mm 600 mAh LiPo)
 // =============================================================================
 module battery_spacer() {
-    // Fits inside 68.4 x 31.4 mm battery bay with 0.4 mm clearance per side
+    // Fits inside 68.4 x 36.4 mm battery bay with 0.4 mm clearance per side
     // Leaves a 53.6 x 16.0 mm pocket at the rear-inner corner
     sp_x = 67.6;
-    sp_y = 30.6;
+    sp_y = 35.6;
     sp_h = 8.5;
     bat_x = 53.6;
     bat_y = 16.0;
