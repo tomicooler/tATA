@@ -73,6 +73,8 @@ pub enum Urc {
     Ctzv,
     #[at_urc("DST")]
     Dst,
+    #[at_urc("+CIEV")]
+    Ciev,
 }
 
 #[cfg(test)]
@@ -108,6 +110,7 @@ mod tests {
             b"\r\n*PSUTTZ: 2026,12,26,12,0,0,\"+04\",0\r\n".as_slice(),
             b"\r\n+CTZV: \"+04\"\r\n".as_slice(),
             b"\r\nDST: 0\r\n".as_slice(),
+            b"\r\n+CIEV: 10,\"21625\",\"TELEKOM HU\",\"THU\", 0, 0\r\n".as_slice(),
         ] {
             let (slice, _) = <Urc as Parser>::parse(raw).unwrap();
             assert!(<Urc as AtatUrc>::parse(slice).is_some());
