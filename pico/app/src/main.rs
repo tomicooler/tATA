@@ -493,8 +493,7 @@ fn low_power_clock_config() -> RpConfig {
     RpConfig::new(clocks)
 }
 
-/// Powers down the unused ring oscillator, holds unused peripherals in reset, and configures
-/// hardware `SLEEP_EN0/1` clock gating for `WFE` idle in `embassy-executor`.
+/// Powers down the unused ring oscillator and holds unused peripherals in reset.
 fn init_low_power_hardware() {
     // 1. Disable ROSC now that clk_ref and clk_sys run off XOSC.
     pac::ROSC
@@ -518,86 +517,6 @@ fn init_low_power_hardware() {
             w.set_hstx(true);
         }
     });
-
-    // 3. Gate unused clocks during WFE sleep while keeping UART0, RTC/POWMAN, Timer/Ticks,
-    // Watchdog, IO/Pads (VBUS IRQ), SRAM/Busfabric/XIP (SWD/RTT), DMA, and XOSC awake.
-    configure_sleep_clocks(false);
-    // Set ARM Cortex-M SCR.SLEEPDEEP (bit 2) so WFE switches from WAKE_EN to SLEEP_EN.
-    unsafe {
-        (*cortex_m::peripheral::SCB::PTR)
-            .scr
-            .modify(|r| r | (1 << 2));
-    }
-}
-
-fn configure_sleep_clocks(usb_enabled: bool) {
-    let c = pac::CLOCKS;
-    #[cfg(feature = "rp2040")]
-    {
-        c.sleep_en0().write(|w| {
-            w.set_clk_sys_clocks(true);
-            w.set_clk_sys_busfabric(true);
-            w.set_clk_sys_dma(true);
-            w.set_clk_sys_io(true);
-            w.set_clk_sys_pads(true);
-            w.set_clk_sys_pll_usb(usb_enabled);
-            w.set_clk_rtc_rtc(true);
-            w.set_clk_sys_rtc(true);
-            w.set_clk_sys_sio(true);
-            w.set_clk_sys_sram0(true);
-            w.set_clk_sys_sram1(true);
-            w.set_clk_sys_sram2(true);
-            w.set_clk_sys_sram3(true);
-        });
-        c.sleep_en1().write(|w| {
-            w.set_clk_sys_sram4(true);
-            w.set_clk_sys_sram5(true);
-            w.set_clk_sys_timer(true);
-            w.set_clk_peri_uart0(true);
-            w.set_clk_sys_uart0(true);
-            w.set_clk_sys_usbctrl(usb_enabled);
-            w.set_clk_usb_usbctrl(usb_enabled);
-            w.set_clk_sys_watchdog(true);
-            w.set_clk_sys_xip(true);
-            w.set_clk_sys_xosc(true);
-        });
-    }
-    #[cfg(feature = "rp2350")]
-    {
-        c.sleep_en0().write(|w| {
-            w.set_clk_sys_clocks(true);
-            w.set_clk_sys_busfabric(true);
-            w.set_clk_sys_dma(true);
-            w.set_clk_sys_io(true);
-            w.set_clk_sys_pads(true);
-            w.set_clk_sys_pll_usb(usb_enabled);
-            w.set_clk_ref_powman(true);
-            w.set_clk_sys_powman(true);
-            w.set_clk_sys_sio(true);
-        });
-        c.sleep_en1().write(|w| {
-            w.set_clk_sys_sram0(true);
-            w.set_clk_sys_sram1(true);
-            w.set_clk_sys_sram2(true);
-            w.set_clk_sys_sram3(true);
-            w.set_clk_sys_sram4(true);
-            w.set_clk_sys_sram5(true);
-            w.set_clk_sys_sram6(true);
-            w.set_clk_sys_sram7(true);
-            w.set_clk_sys_sram8(true);
-            w.set_clk_sys_sram9(true);
-            w.set_clk_ref_ticks(true);
-            w.set_clk_sys_ticks(true);
-            w.set_clk_sys_timer0(true);
-            w.set_clk_peri_uart0(true);
-            w.set_clk_sys_uart0(true);
-            w.set_clk_sys_usbctrl(usb_enabled);
-            w.set_clk_usb(usb_enabled);
-            w.set_clk_sys_watchdog(true);
-            w.set_clk_sys_xip(true);
-            w.set_clk_sys_xosc(true);
-        });
-    }
 }
 
 /// Switches `clk_sys` to 12 MHz `XOSC`, disables `clk_usb`, resets `USBCTRL`, and powers down
@@ -612,7 +531,6 @@ fn enter_battery_clocks() {
     // Hold USB controller in reset and gate clk_usb.
     pac::RESETS.reset().modify(|w| w.set_usbctrl(true));
     pac::CLOCKS.clk_usb_ctrl().modify(|w| w.set_enable(false));
-    configure_sleep_clocks(false);
 
     // Glitchlessly switch clk_sys back to CLK_REF (12 MHz XOSC).
     let c = pac::CLOCKS;
@@ -698,7 +616,6 @@ fn enter_usb_clocks() {
     pac::RESETS.reset().modify(|w| w.set_usbctrl(false));
     while !pac::RESETS.reset_done().read().usbctrl() {}
 
-    configure_sleep_clocks(true);
     logger::set_usb_active(true);
 }
 
