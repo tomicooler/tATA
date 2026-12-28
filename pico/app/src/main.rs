@@ -21,7 +21,7 @@ use embassy_rp::adc::{Adc, Channel, Config as AdcConfig};
 #[cfg(feature = "rp2350")]
 use embassy_rp::aon_timer::{AonTimer, Config as AonTimerConfig, DateTime, DayOfWeek};
 use embassy_rp::bind_interrupts;
-use embassy_rp::clocks::{ClockConfig, PeriClkSrc, SysClkConfig, SysClkSrc};
+use embassy_rp::clocks::{ClockConfig, SysClkConfig, SysClkSrc};
 use embassy_rp::config::Config as RpConfig;
 use embassy_rp::flash::{Async as FlashAsync, Flash};
 use embassy_rp::gpio::{Input, Level, Output, Pull};
@@ -428,7 +428,7 @@ impl embedded_io_async::Read for MonitoringUartRx {
     }
 }
 
-const LEGACY_BAUD_RATE: u32 = 115_200;
+const LEGACY_BAUD_RATE: u32 = 38_400;
 
 async fn uart_write_reliable(uart: &mut BufferedUart, data: &[u8]) {
     let mut written = 0;
@@ -479,10 +479,10 @@ async fn probe_at_ok(uart: &mut BufferedUart) -> bool {
     false
 }
 
-/// One-time seamless migration for SIM868 modules whose NVRAM still has `AT+IPR=115200` saved
-/// from older firmware. If the modem already answers at `FIXED_BAUD_RATE` (38400, or factory
-/// autobaud `AT+IPR=0`), this finishes in ~160 ms. Otherwise it checks `115200` (powering on
-/// once if needed), disables `AT+CSCLK`, switches to `38400`, and persists with `AT&W`.
+/// One-time seamless migration for SIM868 modules whose NVRAM still has `AT+IPR=38400` saved
+/// from an earlier build. If the modem already answers at `FIXED_BAUD_RATE` (115200, or factory
+/// autobaud `AT+IPR=0`), this finishes in ~160 ms. Otherwise it checks `38400` (powering on
+/// once if needed), disables `AT+CSCLK`, switches to `115200`, and persists with `AT&W`.
 async fn ensure_modem_baud(uart: &mut BufferedUart, pico: &mut Pico<'_>) {
     uart.set_baudrate(FIXED_BAUD_RATE);
     if probe_at_ok(uart).await {
@@ -494,7 +494,7 @@ async fn ensure_modem_baud(uart: &mut BufferedUart, pico: &mut Pico<'_>) {
         uart.set_baudrate(LEGACY_BAUD_RATE);
         if probe_at_ok(uart).await {
             info!(
-                "SIM868 responded at legacy {} baud; migrating to {} baud",
+                "SIM868 responded at {} baud; migrating to {} baud",
                 LEGACY_BAUD_RATE, FIXED_BAUD_RATE
             );
             // Disable slow-clock sleep before AT&W so AT+CSCLK=2 is not saved into NVRAM.
@@ -503,7 +503,7 @@ async fn ensure_modem_baud(uart: &mut BufferedUart, pico: &mut Pico<'_>) {
             uart_drain_rx(uart).await;
 
             // SIM800/SIM868 switches UART baud immediately after issuing OK for AT+IPR.
-            uart_write_reliable(uart, b"AT+IPR=38400\r").await;
+            uart_write_reliable(uart, b"AT+IPR=115200\r").await;
             Timer::after(Duration::from_millis(100)).await;
             uart_drain_rx(uart).await;
 
@@ -662,9 +662,9 @@ impl<W: AsyncWrite, const INGRESS_BUF_SIZE: usize> AtatClient
 /// keeping `ROSC` enabled (required by RP2040's watchdog/PSM reset path, which leaves `ROSC`
 /// untouched and would otherwise stall `clk_sys` at 0 Hz on any non-POR reset).
 ///
-/// `clk_sys` stays fixed at 48 MHz on both USB and battery (no runtime PLL or `clk_sys`
-/// switching), `clk_adc` stays at its 48 MHz spec frequency, and `clk_peri` runs from 12 MHz
-/// `XOSC` for exact 0.000% baud-rate error at 38400 baud.
+/// `clk_sys` and `clk_peri` stay fixed at 48 MHz on both USB and battery (no runtime PLL or
+/// `clk_sys` switching; 0.02% UART0 baud error at 115200 baud), and `clk_adc` stays at its
+/// 48 MHz spec frequency.
 fn low_power_clock_config() -> RpConfig {
     let mut clocks = ClockConfig::crystal(12_000_000);
     if let Some(xosc) = clocks.xosc.as_mut() {
@@ -675,7 +675,6 @@ fn low_power_clock_config() -> RpConfig {
         div_int: 1,
         div_frac: 0,
     };
-    clocks.peri_clk_src = Some(PeriClkSrc::Xosc);
     RpConfig::new(clocks)
 }
 

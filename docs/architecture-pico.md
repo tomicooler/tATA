@@ -37,7 +37,7 @@ pico/
 
 | Resource | RP2040 (Pico 1) | RP2350 (Pico 2) | Purpose |
 | :--- | :--- | :--- | :--- |
-| `PIN_0` / `PIN_1` | `UART0` TX / RX (`38400` baud) | `UART0` TX / RX (`38400` baud) | SIM868 AT command & URC link |
+| `PIN_0` / `PIN_1` | `UART0` TX / RX (`115200` baud) | `UART0` TX / RX (`115200` baud) | SIM868 AT command & URC link |
 | `PIN_14` | GPIO Output | GPIO Output | SIM868 `PWRKEY` power toggle |
 | `PIN_24` | GPIO Input (`VBUS` sense) | GPIO Input (`VBUS` sense) | Detects USB power to gate `PLL_USB` and USB CDC-ACM |
 | `PIN_25` | GPIO Output | GPIO Output | Status LED (boot flashes, active event indicator) |
@@ -97,9 +97,9 @@ Instead of `defmt-rtt`, the binary provides its own `#[defmt::global_logger]` th
 
 ## Battery & Low-Power Optimizations
 
-1. **SIM868 automatic slow-clock sleep (`AT+CSCLK=2`):** Enabled at the end of `Service::init` (after `call::init`, `sms::init`, `prune_old_sms`, `AT+CCLK?`, and `powercall` finish—and after `38400` baud and `AT+CLTS=1` via `AT&W` are locked—so `AT+CSCLK=2` stays session-local and never swallows setup commands like `AT+CLIP=1`). After 5 s of UART inactivity with no active call or GNSS session, the SIM868 drops from ~14 mA GSM idle to ~1 mA sleep while still receiving incoming calls (`RING` / `+CLIP`) and SMS (`+CMTI`).
+1. **SIM868 automatic slow-clock sleep (`AT+CSCLK=2`):** Enabled at the end of `Service::init` (after `call::init`, `sms::init`, `prune_old_sms`, `AT+CCLK?`, and `powercall` finish—and after `115200` baud and `AT+CLTS=1` via `AT&W` are locked—so `AT+CSCLK=2` stays session-local and never swallows setup commands like `AT+CLIP=1`). After 5 s of UART inactivity with no active call or GNSS session, the SIM868 drops from ~14 mA GSM idle to ~1 mA sleep while still receiving incoming calls (`RING` / `+CLIP`) and SMS (`+CMTI`).
 2. **`WakingAtatClient` (`pico/app/src/main.rs`):** Wraps `atat::asynch::Client` and tracks `last_activity`. Whenever >= 4 s has elapsed since the previous command completed, it writes a wake pulse (`AT\r`), waits 150 ms (> 100 ms per SIM800 AT Manual §6.2.20), and confirms synchronization with a short `AtWake` (`AT`, 250 ms timeout) before issuing the real command. Chained commands like `AT+CMGS` -> `AtSMSData` run < 50 ms apart and never inject wake bytes.
-3. **Low-power RP2040 / RP2350 clock tree & VBUS-gated USB:** `PLL_SYS` stays powered off (cutting MCU draw vs. stock 125/150 MHz), while `PLL_USB` runs at 48 MHz and feeds `clk_sys` (fixed 48 MHz on both USB and battery — no runtime PLL or `clk_sys` switching), `clk_adc` (48 MHz spec), and `clk_rtc` (RP2040 `46875 Hz`). `clk_ref` and `clk_peri` (UART0 38400 baud, exact 0.000% divisor error) run directly from 12 MHz `XOSC`. `ROSC` stays enabled so RP2040 watchdog/PSM resets (which leave `ROSC` untouched) always boot cleanly. When `PIN_24` (VBUS) is low, `usb_power_task` holds `USBCTRL` in reset and gates `clk_usb`; when VBUS is high, it enables `clk_usb` and USB CDC-ACM logging.
+3. **Low-power RP2040 / RP2350 clock tree & VBUS-gated USB:** `PLL_SYS` stays powered off (cutting MCU draw vs. stock 125/150 MHz), while `PLL_USB` runs at 48 MHz and feeds `clk_sys` / `clk_peri` (fixed 48 MHz on both USB and battery — no runtime PLL or `clk_sys` switching, 0.02% UART0 error at 115200 baud), `clk_adc` (48 MHz spec), and `clk_rtc` (RP2040 `46875 Hz`). `clk_ref` runs directly from 12 MHz `XOSC`. `ROSC` stays enabled so RP2040 watchdog/PSM resets (which leave `ROSC` untouched) always boot cleanly. When `PIN_24` (VBUS) is low, `usb_power_task` holds `USBCTRL` in reset and gates `clk_usb`; when VBUS is high, it enables `clk_usb` and USB CDC-ACM logging.
 4. **Unused peripheral reset & on-demand ADC:** Unused peripherals (`I2C0/1`, `SPI0/1`, `PWM`, `PIO0/1[/2]`, `UART1`, `JTAG`, `HSTX`) are held in reset while `embassy-executor` idles in standard `WFE` sleep (without `SCR.SLEEPDEEP` / `SLEEP_EN` clock gating, avoiding SWD/battery lockups). Diagnostic ADC / temperature readings are performed on demand in blocking mode (`read_diagnostics`) and dropped immediately so the ADC and temperature sensor bias stay powered off while idle.
 
 ### Estimated Power Budget (Battery Mode, Default 15 min / 60 s GPS Poll)
@@ -124,7 +124,7 @@ Instead of `defmt-rtt`, the binary provides its own `#[defmt::global_logger]` th
 1. **Low-Power Clocks, VBUS-Gated USB & Watchdog:** Initializes `embassy-rp` at 48 MHz (`PLL_USB`, with `PLL_SYS` off and `ROSC` kept enabled), puts unused peripherals into reset, spawns `usb_power_task` on `PIN_24` (waiting 2 s for USB enumeration only when booted with VBUS present), logs reset reason, and starts the 6 s watchdog.
 2. **Modem network init (`network::init`):**
    - Probes `AT` (calling `GP14` `PWRKEY` power-on only if unresponsive — keeping an already-running SIM868 alive across warm Pico reboots).
-   - Disables echo (`ATE0`), locks `38400` baud (`AT+IPR=38400`, with automatic one-time `115200` → `38400` migration in `main.rs` before `ingress_task` spawns), and ensures full RF (`AT+CFUN=1`).
+   - Disables echo (`ATE0`), locks `115200` baud (`AT+IPR=115200`, with automatic `38400` → `115200` migration in `main.rs` before `ingress_task` spawns), and ensures full RF (`AT+CFUN=1`).
    - Checks `AT+CLTS?`; if `0`, enables `AT+CLTS=1` and persists it to SIM868 NVRAM once via `AT&W` so future cold boots sync the modem RTC from GSM NITZ broadcasts on registration.
    - Waits for `AT+CPIN?` (`READY`) and voice/SMS registration (`AT+CREG?` = `1` home or `5` roaming).
 3. **Call & SMS init:** Configures `AT+CLIP=1`, audio channel/mic gain/bias (`call::init`), text-mode SMS (`AT+CMGF=1`, `AT+CSMP=17,167,0,0` for GSM 7-bit DCS, `AT+CSCS="IRA"` default TE charset, `AT+CPMS="MT","MT","MT"` for combined SIM + phone storage, `AT+CNMI=...`), and prunes old SMS messages above `keep_n_sms` (clamped below total storage capacity so storage never wedges full).
