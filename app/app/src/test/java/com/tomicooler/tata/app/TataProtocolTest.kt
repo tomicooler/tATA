@@ -46,7 +46,7 @@ class TataProtocolTest {
         assertTrue(cfg.serviceEnabled)
         assertEquals(10, cfg.locatorPollCount)
         assertEquals(900, cfg.checkPeriodSeconds)
-        assertTrue(cfg.callAfterBoot)
+        assertTrue(cfg.callOnPower)
         assertTrue(cfg.debugAlerts)
         assertTrue(cfg.batteryAlerts)
         assertTrue(cfg.detectParking)

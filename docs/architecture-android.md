@@ -52,7 +52,7 @@ flowchart LR
 - Stores up to **`MAX_DEVICES = 5`** independent tracker devices, each identified by a UUID with namespaced preference keys (`dev_<uuid>_*`):
   - **Identity:** `name` (required, case-insensitively unique), `pairPhoneNumber` (required, normalized-unique tracker SIM number), `smsPassword` (default `"12345"`).
   - **Cached location & status:** `CarState` (`latitude`, `longitude`, `accuracyMeters`, `battery`, `timestampMs`, `isCellEstimate`), `ParkState` (`latitude`, `longitude`, `accuracyMeters`), `serviceEnabled`, `lastUpdateMs`, `lastEventType`, `pendingStatusMessage`.
-  - **Cached remote device config:** `DeviceConfigState` (`phoneNumber`, `serviceEnabled`, `locatorPollCount`, `checkPeriodSeconds`, `callAfterBoot`, `debugAlerts`, `batteryAlerts`, `detectParking`, `keepNSms`), `isConfigLoading`, `lastConfigError`, and `PendingConfigChange` (so a confirmed password change automatically updates the local `smsPassword` without locking the user out).
+  - **Cached remote device config:** `DeviceConfigState` (`phoneNumber`, `serviceEnabled`, `locatorPollCount`, `checkPeriodSeconds`, `callOnPower`, `debugAlerts`, `batteryAlerts`, `detectParking`, `keepNSms`), `isConfigLoading`, `lastConfigError`, and `PendingConfigChange` (so a confirmed password change automatically updates the local `smsPassword` without locking the user out).
 - **Global preferences:** `selected_device_id` and `map_dark_theme` (`Boolean?`; defaults to system dark theme until toggled).
 - **Zero automatic SMS cost:** Loading the app or switching devices in the dropdown only reads cached DataStore state and never sends an SMS automatically.
 
@@ -100,7 +100,7 @@ flowchart LR
 ## Remote Device Configuration (`DeviceConfigScreen.kt`)
 
 - Lets the user load current settings from the Pico (`GetConfig`) or push settings (`SetConfig`).
-- **Always sends all 8 shown fields** (phone, polls `1..300`, check interval `1..1440` min, keep SMS `1..100`, debug/battery/bootcall/parking toggles) while keeping `smsPassword` optional (sent only if non-empty). This avoids stale-cache lockouts after flash erases or human SMS edits while still fitting in a single ~65-character SMS.
+- **Always sends all 8 shown fields** (phone, polls `1..300`, check interval `1..1440` min, keep SMS `1..100`, debug/battery/powercall/parking toggles) while keeping `smsPassword` optional (sent only if non-empty). This avoids stale-cache lockouts after flash erases or human SMS edits while still fitting in a single ~65-character SMS.
 - **Alert Phone Number helpers:** Includes a system Contacts picker (`ContactPhonePicker.kt`) and automatically pre-fills the phone's main SIM number via `OwnPhoneNumberProvider` when the tracker's configured alert phone is empty (with a supporting note indicating it is not yet saved to the tracker).
 
 ## Permissions & Testing

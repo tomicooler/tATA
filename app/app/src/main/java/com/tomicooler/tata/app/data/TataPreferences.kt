@@ -44,7 +44,7 @@ data class DeviceConfigState(
     val serviceEnabled: Boolean = true,
     val locatorPollCount: Int = 60,
     val checkPeriodSeconds: Int = 900,
-    val callAfterBoot: Boolean = true,
+    val callOnPower: Boolean = true,
     val debugAlerts: Boolean = true,
     val batteryAlerts: Boolean = true,
     val detectParking: Boolean = true,
@@ -136,7 +136,7 @@ class TataPreferences internal constructor(
         val cfgService = booleanPreferencesKey("${p}cfg_service")
         val cfgPolls = intPreferencesKey("${p}cfg_polls")
         val cfgCheckSecs = intPreferencesKey("${p}cfg_check_secs")
-        val cfgBootCall = booleanPreferencesKey("${p}cfg_boot_call")
+        val cfgPowerCall = booleanPreferencesKey("${p}cfg_power_call")
         val cfgDebugAlerts = booleanPreferencesKey("${p}cfg_debug_alerts")
         val cfgBatAlerts = booleanPreferencesKey("${p}cfg_bat_alerts")
         val cfgDetectParking = booleanPreferencesKey("${p}cfg_detect_parking")
@@ -171,7 +171,7 @@ class TataPreferences internal constructor(
             cfgService,
             cfgPolls,
             cfgCheckSecs,
-            cfgBootCall,
+            cfgPowerCall,
             cfgDebugAlerts,
             cfgBatAlerts,
             cfgDetectParking,
@@ -435,7 +435,7 @@ class TataPreferences internal constructor(
             prefs[keys.cfgService] = config.serviceEnabled
             prefs[keys.cfgPolls] = config.locatorPollCount
             prefs[keys.cfgCheckSecs] = config.checkPeriodSeconds
-            prefs[keys.cfgBootCall] = config.callAfterBoot
+            prefs[keys.cfgPowerCall] = config.callOnPower
             prefs[keys.cfgDebugAlerts] = config.debugAlerts
             prefs[keys.cfgBatAlerts] = config.batteryAlerts
             prefs[keys.cfgDetectParking] = config.detectParking
@@ -543,7 +543,7 @@ class TataPreferences internal constructor(
                 serviceEnabled = prefs[keys.cfgService] ?: true,
                 locatorPollCount = prefs[keys.cfgPolls] ?: 60,
                 checkPeriodSeconds = prefs[keys.cfgCheckSecs] ?: 900,
-                callAfterBoot = prefs[keys.cfgBootCall] ?: true,
+                callOnPower = prefs[keys.cfgPowerCall] ?: true,
                 debugAlerts = prefs[keys.cfgDebugAlerts] ?: true,
                 batteryAlerts = prefs[keys.cfgBatAlerts] ?: true,
                 detectParking = prefs[keys.cfgDetectParking] ?: true,

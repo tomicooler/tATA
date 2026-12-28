@@ -130,8 +130,8 @@ fun DeviceConfigScreen(
         var batteryAlerts by remember(deviceId, base.batteryAlerts) {
             mutableStateOf(base.batteryAlerts)
         }
-        var callAfterBoot by remember(deviceId, base.callAfterBoot) {
-            mutableStateOf(base.callAfterBoot)
+        var callOnPower by remember(deviceId, base.callOnPower) {
+            mutableStateOf(base.callOnPower)
         }
         var detectParking by remember(deviceId, base.detectParking) {
             mutableStateOf(base.detectParking)
@@ -335,7 +335,11 @@ fun DeviceConfigScreen(
 
             ConfigToggleRow("Debug alerts (map updates)", debugAlerts) { debugAlerts = it }
             ConfigToggleRow("Low battery alerts (<25%)", batteryAlerts) { batteryAlerts = it }
-            ConfigToggleRow("Call after boot", callAfterBoot) { callAfterBoot = it }
+            ConfigToggleRow(
+                label = "Call on boot & charging",
+                checked = callOnPower,
+                subtitle = "Calls when the device powers on or starts charging (e.g. car ignition)",
+            ) { callOnPower = it }
             ConfigToggleRow("Automatic parking detection", detectParking) { detectParking = it }
 
             Button(
@@ -381,7 +385,7 @@ fun DeviceConfigScreen(
                                 checkPeriodSeconds = minutesInt * 60,
                                 debugAlerts = debugAlerts,
                                 batteryAlerts = batteryAlerts,
-                                callAfterBoot = callAfterBoot,
+                                callOnPower = callOnPower,
                                 detectParking = detectParking,
                                 keepNSms = keepInt,
                             )
@@ -404,14 +408,24 @@ fun DeviceConfigScreen(
 private fun ConfigToggleRow(
     label: String,
     checked: Boolean,
+    subtitle: String? = null,
     onCheckedChange: (Boolean) -> Unit,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text(text = label, style = MaterialTheme.typography.bodyMedium)
+        Column(modifier = Modifier.weight(1f)) {
+            Text(text = label, style = MaterialTheme.typography.bodyMedium)
+            if (subtitle != null) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
         Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }
@@ -423,7 +437,7 @@ internal fun buildConfigUpdate(
     checkPeriodSeconds: Int,
     debugAlerts: Boolean,
     batteryAlerts: Boolean,
-    callAfterBoot: Boolean,
+    callOnPower: Boolean,
     detectParking: Boolean,
     keepNSms: Int,
 ): ConfigUpdate = configUpdate {
@@ -435,7 +449,7 @@ internal fun buildConfigUpdate(
     this.checkPeriodSeconds = checkPeriodSeconds
     this.debugAlerts = debugAlerts
     this.batteryAlerts = batteryAlerts
-    this.callAfterBoot = callAfterBoot
+    this.callOnPower = callOnPower
     this.detectParking = detectParking
     this.keepNSms = keepNSms
 }

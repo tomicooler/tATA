@@ -332,7 +332,7 @@ async fn soft_reset_module<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
 /// `AT+IPR`). The modem automatically drops from ~14 mA GSM idle to ~1 mA sleep after 5 s of
 /// UART inactivity while still waking on incoming calls, SMS, and UART TX bytes.
 ///
-/// Called at the end of `Service::init` (after `call::init`, `sms::init`, and `bootcall`) so
+/// Called at the end of `Service::init` (after `call::init`, `sms::init`, and `powercall`) so
 /// entering `AT+CSCLK=2` cannot swallow immediately-following setup commands such as `AT+CLIP=1`.
 pub async fn enable_auto_sleep<T: atat::asynch::AtatClient>(client: &mut T) {
     let need_csclk = match send_command_logged(

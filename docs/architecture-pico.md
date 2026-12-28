@@ -73,7 +73,7 @@ flowchart TB
     end
 
     WD["watchdog_task (feeds every 2 s)"]
-    Main["main task (select3: alarm | URC_EVENTS | call_timeout)"]
+    Main["main task (select4: alarm | URC_EVENTS | call_timeout | charge_started)"]
     Flash["FlashStore (64 KiB MapStorage)"]
 
     ActionQ --> Main
@@ -97,7 +97,7 @@ Instead of `defmt-rtt`, the binary provides its own `#[defmt::global_logger]` th
 
 ## Battery & Low-Power Optimizations
 
-1. **SIM868 automatic slow-clock sleep (`AT+CSCLK=2`):** Enabled at the end of `Service::init` (after `call::init`, `sms::init`, `prune_old_sms`, `AT+CCLK?`, and `bootcall` finish—and after `115200` baud and `AT+CLTS=1` via `AT&W` are locked—so `AT+CSCLK=2` stays session-local and never swallows setup commands like `AT+CLIP=1`). After 5 s of UART inactivity with no active call or GNSS session, the SIM868 drops from ~14 mA GSM idle to ~1 mA sleep while still receiving incoming calls (`RING` / `+CLIP`) and SMS (`+CMTI`).
+1. **SIM868 automatic slow-clock sleep (`AT+CSCLK=2`):** Enabled at the end of `Service::init` (after `call::init`, `sms::init`, `prune_old_sms`, `AT+CCLK?`, and `powercall` finish—and after `115200` baud and `AT+CLTS=1` via `AT&W` are locked—so `AT+CSCLK=2` stays session-local and never swallows setup commands like `AT+CLIP=1`). After 5 s of UART inactivity with no active call or GNSS session, the SIM868 drops from ~14 mA GSM idle to ~1 mA sleep while still receiving incoming calls (`RING` / `+CLIP`) and SMS (`+CMTI`).
 2. **`WakingAtatClient` (`pico/app/src/main.rs`):** Wraps `atat::asynch::Client` and tracks `last_activity`. Whenever >= 4 s has elapsed since the previous command completed, it writes a wake pulse (`AT\r`), waits 150 ms (> 100 ms per SIM800 AT Manual §6.2.20), and confirms synchronization with a short `AtWake` (`AT`, 250 ms timeout) before issuing the real command. Chained commands like `AT+CMGS` -> `AtSMSData` run < 50 ms apart and never inject wake bytes.
 3. **Low-power RP2040 / RP2350 clock tree & VBUS-gated USB:** `PLL_SYS` and `ROSC` are never used (both stay powered off). `clk_ref`, `clk_peri` (UART0 115200 baud, 0.08% error), `clk_adc`, and `clk_rtc` (RP2040 `XOSC / 256 = 46875 Hz`) / `AonTimer` (RP2350) all run directly from the 12 MHz `XOSC` crystal. When `PIN_24` (VBUS) is low (booted on battery or after car ignition turns off USB power), `usb_power_task` puts `USBCTRL` in reset, disables `clk_usb`, glitchlessly switches `clk_sys` to 12 MHz `XOSC`, and powers down `PLL_USB`. When VBUS is high, `PLL_USB` (48 MHz) powers up for USB CDC logging.
 4. **Unused peripheral reset & on-demand ADC:** Unused peripherals (`I2C0/1`, `SPI0/1`, `PWM`, `PIO0/1[/2]`, `UART1`, `JTAG`, `HSTX`) are held in reset while `embassy-executor` idles in standard `WFE` sleep (without `SCR.SLEEPDEEP` / `SLEEP_EN` clock gating, avoiding SWD/battery lockups). Diagnostic ADC / temperature readings are performed on demand in blocking mode (`read_diagnostics`) and dropped immediately so the ADC and temperature sensor bias stay powered off while idle.
@@ -128,12 +128,14 @@ Instead of `defmt-rtt`, the binary provides its own `#[defmt::global_logger]` th
    - Checks `AT+CLTS?`; if `0`, enables `AT+CLTS=1` and persists it to SIM868 NVRAM once via `AT&W` so future cold boots sync the modem RTC from GSM NITZ broadcasts on registration.
    - Waits for `AT+CPIN?` (`READY`) and voice/SMS registration (`AT+CREG?` = `1` home or `5` roaming).
 3. **Call & SMS init:** Configures `AT+CLIP=1`, audio channel/mic gain/bias (`call::init`), text-mode SMS (`AT+CMGF=1`, `AT+CSMP=17,167,0,0` for GSM 7-bit DCS, `AT+CSCS="UCS2"` for incoming reads, `AT+CPMS="MT","MT","MT"` for combined SIM + phone storage, `AT+CNMI=...`), and prunes old SMS messages above `keep_n_sms` (clamped below total storage capacity so storage never wedges full).
-4. **Instant RTC sync (`Service::init`):** Reads `AT+CCLK?` from the SIM868 (~10 ms). If valid (`>= 2024-01-01T00:00:00Z`), sets `BoardClock`. Otherwise RTC sync is deferred without blocking boot — keeping `bootcall` latency low indoors — and automatically syncs on the first subsequent GPS fix (which also writes back to `AT+CCLK` for warm-reboot persistence) or incoming unread SMS (using the carrier SMSC timestamp).
-5. **Optional `bootcall` & `AT+CSCLK=2`:** If `call_after_boot` is enabled and `phone_number` is non-empty, dials the paired number (with a 5-minute active-call timeout), then enables `AT+CSCLK=2` automatic slow-clock sleep (`network::enable_auto_sleep`).
+4. **Instant RTC sync (`Service::init`):** Reads `AT+CCLK?` from the SIM868 (~10 ms). If valid (`>= 2024-01-01T00:00:00Z`), sets `BoardClock`. Otherwise RTC sync is deferred without blocking boot — keeping `powercall` latency low indoors — and automatically syncs on the first subsequent GPS fix (which also writes back to `AT+CCLK` for warm-reboot persistence) or incoming unread SMS (using the carrier SMSC timestamp).
+5. **Optional `powercall` & `AT+CSCLK=2`:** If `call_on_power` is enabled and `phone_number` is non-empty, dials the paired number (with a 5-minute active-call timeout), then enables `AT+CSCLK=2` automatic slow-clock sleep (`network::enable_auto_sleep`).
 
 ## Main Event Loop & Business Logic (`service.rs`)
 
-The main loop uses `select3(clock.wait_for_alarm(), URC_EVENTS.receive(), call_timeout)`:
+The main loop uses `select4(clock.wait_for_alarm(), URC_EVENTS.receive(), call_timeout, CHARGE_STARTED.wait())`:
+
+- **Charge-start alert (`handle_charging_started`):** Whenever `PIN_24` (VBUS) rises from LOW to HIGH (50 ms debounced) while running on battery, `usb_power_task` signals `CHARGE_STARTED`. If `call_on_power` is enabled, `phone_number` is non-empty, no call is already active, and the 60-second cooldown has elapsed, the Pico calls the paired phone (covering car ignition-on without needing a reboot).
 
 - **Periodic alarm (`BoardClock`):** Both RP2040 (`Rtc` with full `DateTimeFilter`) and RP2350 (`AonTimer`) track `alarm_target_ms`, support intervals from `60` s up to `86400` s (24 h), and shift pending alarms cleanly whenever `set_time_millis` adjusts the clock.
   - When `service_enabled` is `true`, calls `update_battery()` then `refresh()`.

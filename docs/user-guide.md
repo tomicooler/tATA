@@ -25,12 +25,12 @@ On first boot (blank flash, full-chip erase, or config schema upgrade), the Pico
 | `polls` | Max GPS polling attempts per refresh (~1 s each) | `60` | `1..=300` |
 | `checksecs` | Periodic check interval (seconds) | `900` | `60..=86400` (1 min – 24 hours) |
 | `bat` | Send low battery SMS alerts (< 25%) | `on` | `on` / `off` |
-| `bootcall` | Call paired phone after boot | `on` | `on` / `off` |
+| `powercall` | Call paired phone on boot or when USB charging starts | `on` | `on` / `off` |
 | `keepsms` | Target number of SMS messages to keep on SIM | `20` | `1..=100` |
 
-> **Empty alert phone number:** Leaving `phone` empty is a valid initial state. Outgoing boot calls, theft calls, low-battery/debug alerts, and auto-answering incoming calls stay disabled until an alert number is configured, while SMS commands still work and reply to whichever number sent them.
+> **Empty alert phone number:** Leaving `phone` empty is a valid initial state. Outgoing power/boot calls, theft calls, low-battery/debug alerts, and auto-answering incoming calls stay disabled until an alert number is configured, while SMS commands still work and reply to whichever number sent them.
 
-> **Tip — Car ignition-on detection (`bootcall`):** If the Pico is powered/charged from a switched 12 V / USB outlet that only supplies power while the ignition is on, starting to charge reboots the Pico and automatically triggers the boot call to your configured alert phone number. To avoid getting billed on the tracker SIM when you decline or miss a boot call, disable voicemail and on-device auto-answering features on your phone (for example, on Google Pixel: **Phone → Settings → Take a Message → Off**).
+> **Tip — Car ignition-on detection (`powercall`):** If the Pico is powered/charged from a switched 12 V / USB outlet that only supplies power while the ignition is on, turning on the ignition automatically triggers a call to your configured alert phone number—both on a cold boot and when USB charging starts while already running on battery (with a 60-second cooldown to avoid duplicate calls during engine cranking). To avoid getting billed on the tracker SIM when you decline or miss a power call, disable voicemail and on-device auto-answering features on your phone (for example, on Google Pixel: **Phone → Settings → Take a Message → Off**).
 
 Configuration and device status persist across reboots and normal firmware reflashes in the last 64 KiB of flash. Performing a full-chip erase resets everything back to defaults.
 
@@ -100,9 +100,9 @@ $tATA/config/12345/phone:+36309998877/pass:54321/
 **More examples:**
 
 ```text
-$tATA/config/54321/dbg:off/polls:120/checksecs:3600/bat:off/bootcall:off/keepsms:10
+$tATA/config/54321/dbg:off/polls:120/checksecs:3600/bat:off/powercall:off/keepsms:10
 $tATA/config/54321/phone:/   # clears the alert phone number
-$tATA/config/54321/phone:+36309998877/pass:54321/dbg:on/polls:60/checksecs:900/bat:on/bootcall:on/keepsms:20/
+$tATA/config/54321/phone:+36309998877/pass:54321/dbg:on/polls:60/checksecs:900/bat:on/powercall:on/keepsms:20/
 ```
 
 **Example confirmation reply:**
@@ -113,7 +113,7 @@ dbg:on
 polls:60
 checksecs:900
 bat:on
-bootcall:on
+powercall:on
 keepsms:20
 service:on
 ```
@@ -156,6 +156,6 @@ python3 scripts/cell_locate.py --opencellid-key YOUR_KEY "Cells: 216-30-6699-154
 ## 5. Known Limitations
 
 - **Why `AT+CLBS` (SIMCom built-in GSM location) is not used:** SIM868's `AT+CLBS` command speaks a proprietary TCP protocol to SIMCom's free `lbs-simcom.com:3002` backend, which is unreliable outside China and consistently returns backend errors (`+CLBS: 1` *Location Failed* / `+CLBS: 7` *Other Error*) even over a working GPRS bearer. In addition, the SIM868's built-in SSL stack (`AT+HTTPSSL=1`) cannot reliably negotiate modern TLS 1.2/1.3 + SNI handshakes directly with public HTTPS geolocation APIs such as beaconDB or OpenCelliD. Instead, tATA queries raw serving/neighbor cell IDs locally via `AT+CENG` (requiring **no APN or mobile data** on the tracker SIM) and resolves them in the Android app or via [scripts/cell_locate.py](../scripts/cell_locate.py).
-- **On-device parking & theft detection:** Because `AT+CENG` cell IDs are resolved off-device, automatic parking/theft detection relies on GPS fixes (complemented by `bootcall` for ignition-on alerts).
+- **On-device parking & theft detection:** Because `AT+CENG` cell IDs are resolved off-device, automatic parking/theft detection relies on GPS fixes (complemented by `powercall` for ignition-on alerts).
 - **Low-battery alerts require a synced clock:** To prevent SMS spam during brownout reboot loops, low-battery SMS alerts are only sent once the Pico's RTC has synced (from cellular `AT+CCLK?` / NITZ, a GPS fix, or an incoming SMS timestamp).
 - **Android 13+ sideloading:** Sideloaded APKs installed via a browser/file manager must enable *Allow restricted settings* in *App info* before granting SMS permissions (installing via `adb install` bypasses this).

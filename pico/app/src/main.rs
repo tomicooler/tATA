@@ -15,7 +15,7 @@ use atat::{AtatCmd, AtatIngress, DefaultDigester, Ingress, ResponseSlot, UrcChan
 use cortex_m_rt::{ExceptionFrame, exception};
 use defmt::*;
 use embassy_executor::Spawner;
-use embassy_futures::select::{Either3, select, select3};
+use embassy_futures::select::{Either4, select, select4};
 use embassy_rp::Peri;
 use embassy_rp::adc::{Adc, Channel, Config as AdcConfig};
 #[cfg(feature = "rp2350")]
@@ -45,6 +45,7 @@ use embassy_rp::uart::{
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::{Channel as SyncChannel, Sender};
 use embassy_sync::pubsub;
+use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use embedded_alloc::LlffHeap as Heap;
 use embedded_io_async::Write as AsyncWrite;
@@ -73,6 +74,10 @@ const INGRESS_BUF_SIZE: usize = 1024;
 const URC_CAPACITY: usize = 16;
 const URC_SUBSCRIBERS: usize = 1;
 const ACTIONABLE_URC_CAPACITY: usize = 8;
+
+/// Signaled by `usb_power_task` when USB/charging power (VBUS) rises from LOW to HIGH
+/// while the Pico is already running on battery.
+static CHARGE_STARTED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 #[cfg(feature = "rp2040")]
 const FLASH_SIZE: usize = 2 * 1024 * 1024;
 #[cfg(feature = "rp2040")]
@@ -189,7 +194,7 @@ async fn main(spawner: Spawner) {
         service_enabled: true,
         locator_poll_count: 60,
         check_period_seconds: 15 * 60,
-        call_after_boot: true,
+        call_on_power: true,
         debug_alerts: true,
         battery_alerts: true,
         detect_parking: true,
@@ -232,6 +237,8 @@ async fn main(spawner: Spawner) {
     spawner.spawn(urc_filter_task(sub, URC_EVENTS.sender()).unwrap());
 
     pico.clock.schedule_initial_alarm();
+    // Discard any VBUS edge seen during `service.init` (which already handles `call_on_power`).
+    CHARGE_STARTED.reset();
 
     loop {
         let call_remaining_ms = service
@@ -244,15 +251,16 @@ async fn main(spawner: Spawner) {
             }
         };
 
-        match select3(
+        match select4(
             pico.clock.wait_for_alarm(),
             URC_EVENTS.receive(),
             call_timeout,
+            CHARGE_STARTED.wait(),
         )
         .await
         {
             // Alarm triggered
-            Either3::First(_) => {
+            Either4::First(_) => {
                 pico.set_led_high();
                 let dt = pico.clock.now();
                 let (p26_raw, temp_c) =
@@ -274,7 +282,7 @@ async fn main(spawner: Spawner) {
                 pico.set_led_low();
             }
             // Unsolicited Message
-            Either3::Second(u) => {
+            Either4::Second(u) => {
                 pico.set_led_high();
                 let dt = pico.clock.now();
                 let (p26_raw, temp_c) =
@@ -305,9 +313,17 @@ async fn main(spawner: Spawner) {
                 pico.set_led_low();
             }
             // Active call timeout expired
-            Either3::Third(_) => {
+            Either4::Third(_) => {
                 pico.set_led_high();
                 service.handle_call_timeout(&mut client, &mut pico).await;
+                pico.set_led_low();
+            }
+            // USB / charging power connected while running on battery
+            Either4::Fourth(_) => {
+                pico.set_led_high();
+                service
+                    .handle_charging_started(&mut client, &mut pico, Instant::now().as_millis())
+                    .await;
                 pico.set_led_low();
             }
         }
@@ -637,6 +653,7 @@ async fn usb_power_task(
                 continue;
             }
             enter_usb_clocks();
+            CHARGE_STARTED.signal(());
             info!("USB VBUS connected, CDC logger enabled");
         } else if !usb_clocks_on {
             enter_usb_clocks();

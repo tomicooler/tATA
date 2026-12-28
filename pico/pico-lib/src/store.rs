@@ -119,7 +119,7 @@ pub mod tests {
             service_enabled: true,
             locator_poll_count: 60,
             check_period_seconds: 900,
-            call_after_boot: true,
+            call_on_power: true,
             debug_alerts: true,
             battery_alerts: true,
             detect_parking: true,
