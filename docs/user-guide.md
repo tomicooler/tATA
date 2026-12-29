@@ -60,7 +60,7 @@ The Android companion app (`app/`) communicates over compact `$Tata/<base64url>`
 - **Map overlays:**
   - **Blue dot:** your phone's current location (initial view zooms to a ~5 km radius around your phone).
   - **Blue circle + car marker:** the tracker's latest position and accuracy radius. When the Pico had no GPS fix, the app resolves the `AT+CENG` cell towers via [beaconDB](https://beacondb.net/) over the phone's internet and labels the marker and status chip **`(cell)`**.
-  - **Green circle + park marker:** the active parking zone radius (minimum 150 m).
+  - **Green circle + park marker:** the active parking zone radius (minimum 500 m).
 - **Top-left toggles:**
   - **Service (`S`):** turns periodic background checks on/off on the Pico (solid accent fill when on, muted when off).
   - **Park (`P`):** manually sets or clears the parking zone (solid accent fill when active, muted when off). To avoid setting a park zone without a real GPS fix, Park is only enabled when a GPS location is known (not cell-only) or a park zone is already active (so you can turn it off).
@@ -126,7 +126,7 @@ Format: `$tATA/<command>/<password>`
 | :--- | :--- |
 | `$tATA/location/<password>` | Refreshes battery + location and replies with a Google Maps link, accuracy, battery %, timestamp, and park distance (or `Cells: ...` from `AT+CENG` if GPS has no fix) |
 | `$tATA/call/<password>` | Calls the sender back (up to 5 minutes) for microphone monitoring |
-| `$tATA/park on/<password>` | Sets the current GPS location as the parked zone (minimum 150 m radius; no-op if no GPS fix yet) |
+| `$tATA/park on/<password>` | Sets the current GPS location as the parked zone (minimum 500 m radius; no-op if no GPS fix yet) |
 | `$tATA/park off/<password>` | Clears the parked zone |
 | `$tATA/service on/<password>` | Enables periodic background battery/location checks (persisted) |
 | `$tATA/service off/<password>` | Disables periodic background checks (manual `$tATA/location` still works; persisted) |
