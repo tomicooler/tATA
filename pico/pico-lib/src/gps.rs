@@ -284,6 +284,11 @@ pub enum FixStatus {
     FixedPosition = 1,
 }
 
+/// Number of consecutive live advancing GPS fixes to collect before returning,
+/// letting the GNSS receiver's filter settle after lock acquisition to reduce
+/// cold/warm-start initial-fix position jumps.
+const GPS_SETTLE_FIXES: u8 = 5;
+
 pub async fn get_gps_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
     client: &mut T,
     pico: &mut U,
@@ -303,6 +308,7 @@ pub async fn get_gps_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
     let mut result = None;
     let mut min_ts = min_timestamp_millis;
     let mut saw_unfixed = false;
+    let mut live_fixes: u8 = 0;
 
     for i in 0..max_retries {
         pico.sleep(1000).await;
@@ -320,6 +326,8 @@ pub async fn get_gps_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
                 || resp.longitude.is_none()
             {
                 saw_unfixed = true;
+                live_fixes = 0;
+                result = None;
                 continue;
             }
 
@@ -351,7 +359,11 @@ pub async fn get_gps_location<T: atat::asynch::AtatClient, U: crate::at::PicoHW>
                 accuracy: utils::estimate_gps_accuracy(pdop),
                 unix_timestamp_millis: ts,
             });
-            break;
+            min_ts = Some(ts);
+            live_fixes += 1;
+            if live_fixes >= GPS_SETTLE_FIXES {
+                break;
+            }
         }
     }
 
@@ -501,30 +513,84 @@ mod tests {
         client.results.push_back(Ok("".as_bytes())); // Turn On
         client.results.push_back(Ok("+CGNSINF: ,,,,".as_bytes())); // error
         client.results.push_back(Ok("+CGNSINF: ,,,,".as_bytes())); // error
-        client.results.push_back(Ok("+CGNSINF: 1,1,20221212120221.123,46.7624859,18.6304591,329.218,2.20,285.8,1,,2.1,2.3,0.9,,7,6,,,51,,".as_bytes())); // location
+        client.results.push_back(Ok("+CGNSINF: 1,1,20221212120221.123,46.7624859,18.6304591,329.218,2.20,285.8,1,,2.1,2.3,0.9,,7,6,,,51,,".as_bytes())); // fix 1
+        client.results.push_back(Ok("+CGNSINF: 1,1,20221212120222.123,46.7624860,18.6304592,329.218,0.00,285.8,1,,1.8,2.0,0.9,,7,6,,,51,,".as_bytes())); // fix 2
+        client.results.push_back(Ok("+CGNSINF: 1,1,20221212120223.123,46.7624861,18.6304593,329.218,0.00,285.8,1,,1.5,1.8,0.9,,7,6,,,51,,".as_bytes())); // fix 3 (last poll)
         client.results.push_back(Ok("".as_bytes())); // Turn off
 
         let mut pico = crate::at::tests::PicoMock::default();
         let loc1 = get_gps_location(&mut client, &mut pico, 5, None).await;
-        assert_eq!(5, client.sent_commands.len());
+        assert_eq!(7, client.sent_commands.len());
         assert_eq!("AT+CGNSPWR=1\r", client.sent_commands.get(0).unwrap());
         assert_eq!("AT+CGNSINF\r", client.sent_commands.get(1).unwrap());
         assert_eq!("AT+CGNSINF\r", client.sent_commands.get(2).unwrap());
         assert_eq!("AT+CGNSINF\r", client.sent_commands.get(3).unwrap());
-        assert_eq!("AT+CGNSPWR=0\r", client.sent_commands.get(4).unwrap());
+        assert_eq!("AT+CGNSINF\r", client.sent_commands.get(4).unwrap());
+        assert_eq!("AT+CGNSINF\r", client.sent_commands.get(5).unwrap());
+        assert_eq!("AT+CGNSPWR=0\r", client.sent_commands.get(6).unwrap());
         assert_eq!(
             location::Location {
-                latitude: 46.7624859,
-                longitude: 18.6304591,
-                accuracy: 5.75,
-                unix_timestamp_millis: 1670846541123,
+                latitude: 46.7624861,
+                longitude: 18.6304593,
+                accuracy: 4.5,
+                unix_timestamp_millis: 1670846543123,
             },
             loc1.unwrap()
         );
-        assert_eq!(3, pico.sleep_calls.len());
-        assert_eq!(1000, *pico.sleep_calls.get(0).unwrap());
-        assert_eq!(1000, *pico.sleep_calls.get(1).unwrap());
-        assert_eq!(1000, *pico.sleep_calls.get(2).unwrap());
+        assert_eq!(5, pico.sleep_calls.len());
+    }
+
+    #[tokio::test]
+    async fn test_get_gps_location_settles_and_breaks_after_settle_fixes() {
+        let mut client = crate::at::tests::ClientMock::default();
+        client.results.push_back(Ok(b"")); // Turn On
+        client
+            .results
+            .push_back(Ok(b"+CGNSINF: 1,0,,,,,,,,,,,,,,,,,,,")); // poll 0: unfixed
+        // Polls 1..=5: 5 consecutive advancing fixes -> should break after poll 5 (not run polls 6..9)
+        client.results.push_back(Ok(b"+CGNSINF: 1,1,20261226144758.000,47.503000,19.053000,100.0,0.0,0.0,1,,4.0,6.0,4.0,,5,4,1,,35,5.0,5.0"));
+        client.results.push_back(Ok(b"+CGNSINF: 1,1,20261226144759.000,47.501000,19.051000,100.0,0.0,0.0,1,,2.5,3.5,2.5,,6,5,1,,38,5.0,5.0"));
+        client.results.push_back(Ok(b"+CGNSINF: 1,1,20261226144800.000,47.500200,19.050200,100.0,0.0,0.0,1,,1.5,2.2,1.5,,7,6,2,,40,5.0,5.0"));
+        client.results.push_back(Ok(b"+CGNSINF: 1,1,20261226144801.000,47.500050,19.050050,100.0,0.0,0.0,1,,1.2,1.8,1.2,,8,6,2,,42,5.0,5.0"));
+        client.results.push_back(Ok(b"+CGNSINF: 1,1,20261226144802.000,47.500000,19.050000,100.0,0.0,0.0,1,,1.0,1.6,1.0,,8,7,2,,43,5.0,5.0"));
+        client.results.push_back(Ok(b"")); // Turn Off
+        let mut pico = crate::at::tests::PicoMock::default();
+
+        let loc = get_gps_location(&mut client, &mut pico, 10, None)
+            .await
+            .unwrap();
+        assert_eq!(loc.latitude, 47.500000);
+        assert_eq!(loc.longitude, 19.050000);
+        assert_eq!(loc.accuracy, 4.0);
+        // TurnOn + 6 polls (1 unfixed + 5 settle fixes) + TurnOff = 8 commands
+        assert_eq!(client.sent_commands.len(), 8);
+    }
+
+    #[tokio::test]
+    async fn test_get_gps_location_discards_transient_flicker_when_lock_lost() {
+        let mut client = crate::at::tests::ClientMock::default();
+        client.results.push_back(Ok(b"")); // Turn On
+        client
+            .results
+            .push_back(Ok(b"+CGNSINF: 1,0,,,,,,,,,,,,,,,,,,,")); // poll 0: unfixed
+        // poll 1: brief noisy multipath lock
+        client.results.push_back(Ok(b"+CGNSINF: 1,1,20261226144758.000,47.505000,19.055000,100.0,0.0,0.0,1,,4.0,6.0,4.0,,4,3,0,,28,5.0,5.0"));
+        // poll 2: lock immediately lost -> flicker discarded
+        client
+            .results
+            .push_back(Ok(b"+CGNSINF: 1,0,,,,,,,,,,,,,,,,,,,"));
+        // poll 3: still unfixed
+        client
+            .results
+            .push_back(Ok(b"+CGNSINF: 1,0,,,,,,,,,,,,,,,,,,,"));
+        client.results.push_back(Ok(b"")); // Turn Off
+        let mut pico = crate::at::tests::PicoMock::default();
+
+        assert!(
+            get_gps_location(&mut client, &mut pico, 4, None)
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -551,23 +617,26 @@ mod tests {
     #[tokio::test]
     async fn test_get_gps_location_ignores_stale_cached_fix_and_waits_for_newer() {
         let stale = b"+CGNSINF: 1,1,20261226143258.000,47.500000,19.050000,100.0,0.0,0.0,1,,1.0,2.0,1.0,,8,6,2,,40,5.0,5.0";
-        let fresh = b"+CGNSINF: 1,1,20261226144758.000,47.500100,19.050100,100.0,0.0,0.0,1,,1.0,2.0,1.0,,8,6,2,,40,5.0,5.0";
+        let fresh1 = b"+CGNSINF: 1,1,20261226144758.000,47.500100,19.050100,100.0,0.0,0.0,1,,1.0,2.0,1.0,,8,6,2,,40,5.0,5.0";
+        let fresh2 = b"+CGNSINF: 1,1,20261226144759.000,47.500120,19.050120,100.0,0.0,0.0,1,,1.0,2.0,1.0,,8,6,2,,40,5.0,5.0";
         let prev_ts = 1_798_295_578_000; // 2026-12-26T14:32:58Z
 
         let mut client = crate::at::tests::ClientMock::default();
         client.results.push_back(Ok(b"")); // Turn On
         client.results.push_back(Ok(stale)); // poll 0: stale cached fix -> ignored
         client.results.push_back(Ok(stale)); // poll 1: still stale -> ignored
-        client.results.push_back(Ok(fresh)); // poll 2: live newer fix -> accepted
+        client.results.push_back(Ok(fresh1)); // poll 2: live newer fix #1
+        client.results.push_back(Ok(fresh1)); // poll 3: duplicate ts -> ignored (does not reset)
+        client.results.push_back(Ok(fresh2)); // poll 4: live newer fix #2 (last poll)
         client.results.push_back(Ok(b"")); // Turn Off
         let mut pico = crate::at::tests::PicoMock::default();
 
         let loc = get_gps_location(&mut client, &mut pico, 5, Some(prev_ts))
             .await
             .unwrap();
-        assert_eq!(loc.latitude, 47.500100);
+        assert_eq!(loc.latitude, 47.500120);
         assert!(loc.unix_timestamp_millis > prev_ts);
-        assert_eq!(client.sent_commands.len(), 5);
+        assert_eq!(client.sent_commands.len(), 7);
     }
 
     #[tokio::test]

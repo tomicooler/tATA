@@ -256,7 +256,7 @@ impl Configuration {
 const FIVE_MINUTES_IN_MILLIS: u64 = 5 * 60 * 1_000;
 const TWENTY_FIVE_MINUTES_IN_MILLIS: u64 = 5 * FIVE_MINUTES_IN_MILLIS;
 const CHARGE_CALL_COOLDOWN_MS: u64 = 60_000;
-const MINIMUM_PARK_LOCATION_ACCURACY_IN_METERS: f64 = 150.0;
+const MINIMUM_PARK_LOCATION_ACCURACY_IN_METERS: f64 = 500.0;
 const MAX_PROTO_CELL_TOWERS: usize = 3;
 // Keeps GSM 7-bit (AT+CSCS="IRA") status SMS within the 160-character single-SMS limit.
 const MAX_PROTO_SMS_CHARS: usize = 160;
@@ -1337,13 +1337,33 @@ mod tests {
         client.results.push_back(Ok(b"")); // AT+CCLK write
         push_sms_ok(&mut client);
         service.refresh(&mut client, &mut pico, &mut store).await;
-        assert!(service.status.park_location.is_some());
+        assert_eq!(
+            service.status.park_location.unwrap().accuracy,
+            MINIMUM_PARK_LOCATION_ACCURACY_IN_METERS
+        );
         assert_eq!(store.saved_statuses.len(), 2);
         assert!(
             client
                 .sent_commands
                 .iter()
                 .any(|c| c.starts_with("AT+CMGS="))
+        );
+
+        // 2b. ~330 m GPS drift stays inside the 500 m minimum park radius -> no theft alert
+        let fix_drift = b"+CGNSINF: 1,1,20260101123500.000,47.003000,19.000000,100.0,0.0,0.0,1,,1.0,2.0,1.0,,8,6,2,,40,5.0,5.0\r\n";
+        let mut client = ClientMock::default();
+        client.results.push_back(Ok(b""));
+        client.results.push_back(Ok(fix_drift));
+        client.results.push_back(Ok(b""));
+        client.results.push_back(Ok(b"")); // AT+CCLK write
+        service.refresh(&mut client, &mut pico, &mut store).await;
+        assert!(service.status.park_location.is_some());
+        assert_eq!(store.saved_statuses.len(), 3);
+        assert!(
+            !client
+                .sent_commands
+                .iter()
+                .any(|c| c.starts_with("ATD") || c.starts_with("AT+CMGS="))
         );
 
         // 3. Large move -> sends theft debug SMS, clears park location, starts non-blocking call
@@ -1358,7 +1378,7 @@ mod tests {
         service.refresh(&mut client, &mut pico, &mut store).await;
 
         assert!(service.status.park_location.is_none());
-        assert_eq!(store.saved_statuses.len(), 3);
+        assert_eq!(store.saved_statuses.len(), 4);
         assert_eq!(service.status.last_big_location_change, 1_767_271_200_000);
         assert!(service.active_call_deadline_ms().is_some());
         assert!(
