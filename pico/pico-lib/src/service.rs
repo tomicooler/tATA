@@ -3,7 +3,7 @@ use core::cmp::{max, min};
 use alloc::format;
 use alloc::string::ToString;
 use atat::heapless::String;
-use defmt::info;
+use defmt::{debug, info};
 use libm::pow;
 use serde::{Deserialize, Serialize};
 
@@ -486,18 +486,36 @@ impl Service {
 
                 match cmd {
                     HumanCommand::Location => {
+                        debug!("Service: action refresh location (human)");
                         self.update_battery(client, pico, store).await;
                         self.refresh(client, pico, store).await;
                         self.send_human_status(client, pico, &phone_number).await;
                     }
                     HumanCommand::Call => {
+                        debug!("Service: action call back (human)");
                         self.start_call(client, pico, &phone_number).await;
                     }
                     HumanCommand::Park(enable) => {
+                        debug!(
+                            "Service: action {} (human)",
+                            if enable {
+                                "enable park"
+                            } else {
+                                "disable park"
+                            }
+                        );
                         self.apply_park(enable);
                         store.save_status(&self.status).await;
                     }
                     HumanCommand::Service(enable) => {
+                        debug!(
+                            "Service: action {} (human)",
+                            if enable {
+                                "enable service"
+                            } else {
+                                "disable service"
+                            }
+                        );
                         if self.cfg.service_enabled != enable {
                             self.cfg.service_enabled = enable;
                             store.save_config(&self.cfg).await;
@@ -538,21 +556,39 @@ impl Service {
 
         match action {
             Action::Call(true) => {
+                debug!("Service: action call back");
                 self.start_call(client, pico, &phone_number).await;
             }
             Action::Refresh(true) => {
+                debug!("Service: action refresh location");
                 self.update_battery(client, pico, store).await;
                 self.refresh(client, pico, store).await;
                 self.send_proto_status(client, pico, &phone_number, EventType::Unspecified)
                     .await;
             }
             Action::SetPark(enable) => {
+                debug!(
+                    "Service: action {}",
+                    if enable {
+                        "enable park"
+                    } else {
+                        "disable park"
+                    }
+                );
                 self.apply_park(enable);
                 store.save_status(&self.status).await;
                 self.send_proto_status(client, pico, &phone_number, EventType::Unspecified)
                     .await;
             }
             Action::SetService(enable) => {
+                debug!(
+                    "Service: action {}",
+                    if enable {
+                        "enable service"
+                    } else {
+                        "disable service"
+                    }
+                );
                 if self.cfg.service_enabled != enable {
                     self.cfg.service_enabled = enable;
                     store.save_config(&self.cfg).await;
@@ -561,6 +597,7 @@ impl Service {
                     .await;
             }
             Action::GetConfig(true) => {
+                debug!("Service: action get config");
                 let event = ProtectorEvent {
                     version: PROTOCOL_VERSION,
                     payload: Some(Payload::Config(self.cfg.to_proto())),
@@ -569,6 +606,7 @@ impl Service {
                     .await;
             }
             Action::SetConfig(update) => {
+                debug!("Service: action set config");
                 let mut next = self.cfg.clone();
                 let payload = match next.apply_proto_update(&update) {
                     Ok(()) => {
@@ -1026,6 +1064,9 @@ mod tests {
 
     fn push_sms_ok(client: &mut ClientMock<'_>) {
         client.results.push_back(Ok(b"")); // AT+CSCS="IRA"
+        // Exercise direct AT+CMGS fallback in service-layer tests; the verified
+        // AT+CMGW -> AT+CMGR -> AT+CMSS -> AT+CMGD path is covered in sms::tests.
+        client.results.push_back(Err(atat::InternalError::Error)); // AT+CMGW fails -> fallback
         client.results.push_back(Ok(b"")); // AT+CMGS
         client.results.push_back(Ok(b"+CMGS: 1")); // AtSMSData
     }
@@ -1103,8 +1144,8 @@ mod tests {
         assert!((service.status.battery - 0.20).abs() < 1e-6);
         assert_eq!(service.status.last_battery_alert, 1_767_271_200_000);
         assert_eq!(store.saved_statuses.len(), 2);
-        assert_eq!(client.sent_commands.len(), 4);
-        assert_eq!(client.sent_commands[3], "Battery alert 20.00 %!\x1a");
+        assert_eq!(client.sent_commands.len(), 5);
+        assert_eq!(client.sent_commands[4], "Battery alert 20.00 %!\x1a");
 
         // Second low-battery reading within 24 hours must not send another SMS.
         client.sent_commands.clear();
@@ -1130,8 +1171,8 @@ mod tests {
 
         assert!((service.status.battery - 0.10).abs() < 1e-6);
         assert_eq!(service.status.last_battery_alert, expected_second_alert_ts);
-        assert_eq!(client.sent_commands.len(), 4);
-        assert_eq!(client.sent_commands[3], "Battery alert 10.00 %!\x1a");
+        assert_eq!(client.sent_commands.len(), 5);
+        assert_eq!(client.sent_commands[4], "Battery alert 10.00 %!\x1a");
     }
 
     #[tokio::test]
@@ -1268,7 +1309,7 @@ mod tests {
 
         let expected_reply = "phone:+36307654321\ndbg:off\npolls:180\nchecksecs:10800\nbat:off\npowercall:off\nkeepsms:5\nservice:on";
         assert!(!expected_reply.contains("98765"));
-        assert_eq!(client.sent_commands[5], format!("{expected_reply}\x1a"));
+        assert_eq!(client.sent_commands[6], format!("{expected_reply}\x1a"));
 
         // Old password must now be rejected.
         let bad = cmgr_response("REC UNREAD", "+36301234567", "$tATA/config/12345/dbg:on/");
@@ -1520,16 +1561,16 @@ mod tests {
             .send_proto_status(&mut client, &mut pico, &to, EventType::Unspecified)
             .await;
 
-        assert_eq!(client.sent_commands.len(), 3);
+        assert_eq!(client.sent_commands.len(), 4);
         assert_eq!(client.sent_commands[0], "AT+CSCS=\"IRA\"\r");
         // GSM-7 body + Ctrl-Z must stay <= 161 bytes (160 chars).
         assert!(
-            client.sent_commands[2].len() <= MAX_PROTO_SMS_CHARS + 1,
+            client.sent_commands[3].len() <= MAX_PROTO_SMS_CHARS + 1,
             "AtSMSData len {} exceeds {}",
-            client.sent_commands[2].len(),
+            client.sent_commands[3].len(),
             MAX_PROTO_SMS_CHARS + 1
         );
-        let body = client.sent_commands[2].strip_suffix('\x1a').unwrap();
+        let body = client.sent_commands[3].strip_suffix('\x1a').unwrap();
         let event = decode_event(body).unwrap();
         let Some(Payload::Status(st)) = event.payload else {
             panic!("expected Status payload");
@@ -1672,6 +1713,37 @@ mod tests {
                 .any(|c| c.starts_with("AT+CMGS="))
         );
 
+        let clear_park_cmd = encode_command(&TataCommand {
+            version: PROTOCOL_VERSION,
+            password: "12345".to_string(),
+            action: Some(Action::SetPark(false)),
+        });
+        let resp = cmgr_response("REC UNREAD", "+36301234567", &clear_park_cmd);
+        let mut client = ClientMock::default();
+        push_read_unread(&mut client, resp.as_bytes());
+        push_sms_ok(&mut client);
+        push_no_prune(&mut client);
+
+        service
+            .handle_sms(&mut client, &mut pico, &mut store, 2)
+            .await;
+        assert!(service.status.park_location.is_none());
+        assert_eq!(store.saved_statuses.len(), 2);
+        let sms_payload = client
+            .sent_commands
+            .iter()
+            .find_map(|c| c.strip_suffix('\x1a'))
+            .expect("expected SMS payload");
+        let decoded = crate::protocol::decode_event(sms_payload).expect("valid ProtectorEvent");
+        match decoded.payload {
+            Some(Payload::Status(status)) => {
+                assert!(status.car_location.is_some());
+                assert!(status.park_location.is_none());
+                assert_eq!(status.service_enabled, Some(true));
+            }
+            other => panic!("expected Status payload, got {:?}", other),
+        }
+
         let svc_cmd = encode_command(&TataCommand {
             version: PROTOCOL_VERSION,
             password: "12345".to_string(),
@@ -1684,7 +1756,7 @@ mod tests {
         push_no_prune(&mut client);
 
         service
-            .handle_sms(&mut client, &mut pico, &mut store, 2)
+            .handle_sms(&mut client, &mut pico, &mut store, 3)
             .await;
         assert!(!service.cfg.service_enabled);
         assert_eq!(store.saved_configs.len(), 1);

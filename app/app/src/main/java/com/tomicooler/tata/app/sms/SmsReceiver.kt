@@ -6,6 +6,8 @@ import android.content.Intent
 import android.os.Build
 import android.provider.Telephony
 import android.telephony.PhoneNumberUtils
+import android.telephony.TelephonyManager
+import android.util.Log
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ProcessLifecycleOwner
 import com.tomicooler.tata.app.TataApplication
@@ -51,7 +53,13 @@ class SmsReceiver : BroadcastReceiver() {
                         it.pairPhoneNumber.isNotBlank() &&
                             numbersMatch(context, it.pairPhoneNumber, sender)
                     } ?: continue
-                    val event = TataProtocol.decodeEvent(bodyBuilder.toString()) ?: continue
+                    val rawBody = bodyBuilder.toString()
+                    Log.d(TAG, "Received SMS for '${device.name}' (${rawBody.length} chars): $rawBody")
+                    val event = TataProtocol.decodeEvent(rawBody)
+                    if (event == null) {
+                        Log.w(TAG, "Ignoring undecodable SMS for '${device.name}': $rawBody")
+                        continue
+                    }
                     when (event.payloadCase) {
                         ProtectorEvent.PayloadCase.STATUS -> {
                             prefs.applyStatusUpdate(device.id, event.status)
@@ -101,9 +109,10 @@ class SmsReceiver : BroadcastReceiver() {
                         ProtectorEvent.PayloadCase.PAYLOAD_NOT_SET, null -> Unit
                     }
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
                 // Keep BroadcastReceiver resilient so a malformed intent or OEM telephony quirk
                 // never crashes the process or skips pendingResult.finish().
+                Log.w(TAG, "Failed to process incoming SMS", t)
             } finally {
                 pendingResult.finish()
             }
@@ -112,8 +121,11 @@ class SmsReceiver : BroadcastReceiver() {
 
     private fun numbersMatch(context: Context, expected: String, actual: String): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val countryIso = context.resources.configuration.locales[0].country.ifBlank { "US" }
-            PhoneNumberUtils.areSamePhoneNumber(expected, actual, countryIso)
+            val tm = context.getSystemService(TelephonyManager::class.java)
+            val countryIso = tm?.simCountryIso?.takeIf { it.isNotBlank() }
+                ?: tm?.networkCountryIso?.takeIf { it.isNotBlank() }
+                ?: context.resources.configuration.locales[0].country.ifBlank { "US" }
+            PhoneNumberUtils.areSamePhoneNumber(expected, actual, countryIso.uppercase())
         } else {
             @Suppress("DEPRECATION")
             PhoneNumberUtils.compare(expected, actual)
@@ -122,4 +134,8 @@ class SmsReceiver : BroadcastReceiver() {
 
     private fun isAppInForeground(): Boolean =
         ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+
+    private companion object {
+        const val TAG = "TataSmsReceiver"
+    }
 }

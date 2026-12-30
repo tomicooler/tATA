@@ -5,7 +5,7 @@ use atat::atat_derive::AtatCmd;
 use atat::atat_derive::AtatEnum;
 use atat::atat_derive::AtatResp;
 use atat::heapless::String;
-use defmt::info;
+use defmt::{debug, info, warn};
 
 use crate::at::NoResponse;
 use crate::hexstr::UCS2HexString;
@@ -143,6 +143,113 @@ impl<'a> AtatCmd for AtSMSData {
             Err(e) => Err(e.into()),
         }
     }
+}
+
+// 4.2.6 AT+CMGW Write SMS Message to Memory
+// AT+CMGW=<da>[,<toda>[,<stat>]]<CR>text is entered[ctrl-Z/ESC]
+#[derive(Clone, Debug, Format, AtatCmd)]
+#[at_cmd("+CMGW", NoResponse, timeout_ms = 5000)] // NoResponse == waiting for prompt ">"
+pub struct AtSMSWriteToMemory {
+    pub number: String<30>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AtSMSWriteData {
+    pub message: String<160>,
+}
+
+// +CMGW: <index>
+#[derive(Debug, Clone, AtatResp, PartialEq, Eq, Default)]
+pub struct SMSWriteDataResponse {
+    pub index: u32,
+}
+
+impl AtatCmd for AtSMSWriteData {
+    type Response = SMSWriteDataResponse;
+
+    const MAX_TIMEOUT_MS: u32 = 5000;
+
+    fn write(&self, buf: &mut [u8]) -> usize {
+        let bytes = self.message.as_bytes();
+        let ctrl_z = b"\x1a";
+        let total = bytes.len() + ctrl_z.len();
+        if buf.len() < total {
+            return 0;
+        }
+        buf[..bytes.len()].copy_from_slice(bytes);
+        buf[bytes.len()..total].copy_from_slice(ctrl_z);
+        total
+    }
+
+    fn parse(
+        &self,
+        resp: Result<&[u8], atat::InternalError>,
+    ) -> Result<Self::Response, atat::Error> {
+        match resp {
+            Ok(v) => {
+                let s = v.strip_prefix(b"+CMGW:").ok_or(atat::Error::Parse)?;
+                let s = core::str::from_utf8(s)
+                    .map_err(|_| atat::Error::Parse)?
+                    .trim();
+                let index: u32 = s.parse().map_err(|_| atat::Error::Parse)?;
+                Ok(SMSWriteDataResponse { index })
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+// 4.2.4 AT+CMGR=<index> (IRA text-mode read-back of a stored SMS-SUBMIT draft for verification)
+#[derive(Clone, Debug, Format, AtatCmd)]
+#[at_cmd("+CMGR", StoredSmsBodyResponse, parse = parse_stored_sms_body, timeout_ms = 5000)]
+pub struct AtReadStoredSmsBody {
+    pub index: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StoredSmsBodyResponse {
+    pub body: String<160>,
+}
+
+impl atat::AtatResp for StoredSmsBodyResponse {}
+
+fn parse_stored_sms_body(response: &[u8]) -> Result<StoredSmsBodyResponse, AtatError> {
+    if !response.starts_with(b"+CMGR:") {
+        return Err(atat::Error::Parse.into());
+    }
+    let body_bytes = if let Some(pos) = response.windows(2).position(|w| w == b"\r\n") {
+        &response[pos + 2..]
+    } else if let Some(pos) = response.iter().position(|&b| b == b'\n') {
+        &response[pos + 1..]
+    } else {
+        return Err(atat::Error::Parse.into());
+    };
+    let body_str = core::str::from_utf8(body_bytes)?;
+    let body = String::<160>::try_from(body_str).map_err(|_| atat::Error::Parse)?;
+    Ok(StoredSmsBodyResponse { body })
+}
+
+// 4.2.7 AT+CMSS Send SMS Message from Storage
+// AT+CMSS=<index>
+#[derive(Clone, Debug, Format, AtatCmd)]
+#[at_cmd("+CMSS", SendStoredSmsResponse, parse = parse_cmss_response, timeout_ms = 60000)]
+pub struct AtSendStoredSms {
+    pub index: u32,
+}
+
+// +CMSS: <mr>
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SendStoredSmsResponse {
+    pub mr: i32,
+}
+
+impl atat::AtatResp for SendStoredSmsResponse {}
+
+fn parse_cmss_response(response: &[u8]) -> Result<SendStoredSmsResponse, AtatError> {
+    let s = response.strip_prefix(b"+CMSS:").ok_or(atat::Error::Parse)?;
+    let s = core::str::from_utf8(s)?.trim();
+    let mr: i32 = s.parse()?;
+    Ok(SendStoredSmsResponse { mr })
 }
 
 // 4.2.15 AT+CSMP Set SMS Text Mode Parameters
@@ -457,21 +564,28 @@ pub async fn init<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
     .ok();
 }
 
-pub async fn send_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
+const SEND_SMS_VERIFY_ATTEMPTS: u8 = 3;
+const READ_STORED_SMS_RETRIES: u8 = 2;
+const DELETE_SMS_RETRIES: u8 = 3;
+
+async fn delete_sms_retry<T: atat::asynch::AtatClient>(client: &mut T, index: u32) {
+    let _ = send_command_logged_retry(
+        client,
+        &AtDeleteSmsWrite {
+            index,
+            delflag: Some(DeleteSmsFlag::SpecifiedIndex),
+        },
+        "AtDeleteSmsWrite",
+        DELETE_SMS_RETRIES,
+    )
+    .await;
+}
+
+async fn send_sms_direct<T: atat::asynch::AtatClient>(
     client: &mut T,
-    _pico: &mut U,
     number: &String<30>,
     message: &String<160>,
 ) {
-    // Outgoing SMS are pure ASCII/GSM-7. Explicitly select IRA so SIM868 accepts up to
-    // 160 chars (161 B on UART) regardless of whatever charset a previous read used.
-    if set_te_charset(client, "IRA", "AtSelectTECharsetWrite IRA")
-        .await
-        .is_err()
-    {
-        return;
-    }
-
     if send_command_logged(
         client,
         &AtSMSSend {
@@ -492,6 +606,121 @@ pub async fn send_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
         .await
         .ok();
     }
+}
+
+/// Sends an ASCII/GSM-7 SMS reliably over a no-flow-control UART link:
+/// 1. Explicitly selects `IRA` charset so SIM868 accepts up to 160 chars.
+/// 2. Writes a draft to SIM868 storage via `AT+CMGW`, reads it back via `AT+CMGR=<idx>`,
+///    and verifies the stored text matches `message` before transmitting via `AT+CMSS=<idx>`
+///    and deleting the temporary slot via `AT+CMGD=<idx>,0`. Any UART TX corruption/drop
+///    is caught locally and retried (up to 3 attempts) instead of sending a garbled SMS.
+/// 3. Falls back to direct `AT+CMGS` if `AT+CMGW` fails (e.g. SIM/ME storage is full).
+pub async fn send_sms<T: atat::asynch::AtatClient, U: crate::at::PicoHW>(
+    client: &mut T,
+    _pico: &mut U,
+    number: &String<30>,
+    message: &String<160>,
+) {
+    debug!(
+        "SMS SEND len={} message={}",
+        message.len(),
+        message.as_str()
+    );
+
+    // Outgoing SMS are pure ASCII/GSM-7. Explicitly select IRA so SIM868 accepts up to
+    // 160 chars (161 B on UART) regardless of whatever charset a previous read used.
+    if set_te_charset(client, "IRA", "AtSelectTECharsetWrite IRA")
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    let expected = message.as_str().trim_end_matches(['\r', '\n']);
+
+    for _ in 0..SEND_SMS_VERIFY_ATTEMPTS {
+        if send_command_logged(
+            client,
+            &AtSMSWriteToMemory {
+                number: number.clone(),
+            },
+            "AtSMSWriteToMemory",
+        )
+        .await
+        .is_err()
+        {
+            warn!("AT+CMGW prompt failed; falling back to direct AT+CMGS");
+            break;
+        }
+
+        let Ok(written) = send_command_logged(
+            client,
+            &AtSMSWriteData {
+                message: message.clone(),
+            },
+            "AtSMSWriteData",
+        )
+        .await
+        else {
+            warn!("AT+CMGW data write failed; falling back to direct AT+CMGS");
+            break;
+        };
+
+        let verified = match send_command_logged_retry(
+            client,
+            &AtReadStoredSmsBody {
+                index: written.index,
+            },
+            "AtReadStoredSmsBody",
+            READ_STORED_SMS_RETRIES,
+        )
+        .await
+        {
+            Ok(stored) => {
+                let actual = stored.body.as_str().trim_end_matches(['\r', '\n']);
+                if actual == expected {
+                    true
+                } else {
+                    warn!(
+                        "SMS draft mismatch in slot {} (expected len={}, got len={}), retrying",
+                        written.index,
+                        expected.len(),
+                        actual.len()
+                    );
+                    debug!("  expected={}", expected);
+                    debug!("  actual={}", actual);
+                    false
+                }
+            }
+            Err(_) => {
+                warn!(
+                    "Could not read back SMS draft in slot {}, retrying",
+                    written.index
+                );
+                false
+            }
+        };
+
+        if verified {
+            let sent = send_command_logged(
+                client,
+                &AtSendStoredSms {
+                    index: written.index,
+                },
+                "AtSendStoredSms",
+            )
+            .await;
+            delete_sms_retry(client, written.index).await;
+            if sent.is_ok() {
+                return;
+            }
+            warn!("AT+CMSS failed for slot {}, retrying", written.index);
+        } else {
+            delete_sms_retry(client, written.index).await;
+        }
+    }
+
+    send_sms_direct(client, number, message).await;
 }
 
 const READ_SMS_RETRIES: u8 = 3;
@@ -775,6 +1004,26 @@ mod tests {
             },
             "this is the text message\x1a",
         ),
+        test_at_write_sms_to_memory: (
+            AtSMSWriteToMemory {
+                number: String::try_from("+36301234567").unwrap(),
+            },
+            "AT+CMGW=\"+36301234567\"\r",
+        ),
+        test_at_write_sms_data: (
+            AtSMSWriteData {
+                message: String::try_from("this is the text message").unwrap(),
+            },
+            "this is the text message\x1a",
+        ),
+        test_at_read_stored_sms_body: (
+            AtReadStoredSmsBody { index: 9 },
+            "AT+CMGR=9\r",
+        ),
+        test_at_send_stored_sms: (
+            AtSendStoredSms { index: 9 },
+            "AT+CMSS=9\r",
+        ),
         test_at_set_sms_text_mode_params_write: (
             AtSetSmsTextModeParamsWrite {
                 fo: 17,
@@ -855,6 +1104,43 @@ mod tests {
         assert_eq!(
             Err(atat::Error::Timeout),
             cmd.parse(Err(atat::InternalError::Timeout)),
+        );
+    }
+
+    #[test]
+    fn test_cmgw_readback_and_cmss_responses() {
+        let write_cmd = AtSMSWriteData {
+            message: String::try_from("$Tata/abc").unwrap(),
+        };
+        assert_eq!(
+            SMSWriteDataResponse { index: 9 },
+            write_cmd.parse(Ok(b"+CMGW: 9")).unwrap()
+        );
+        assert_eq!(
+            Err(atat::Error::Error),
+            write_cmd.parse(Err(atat::InternalError::Error))
+        );
+
+        let read_cmd = AtReadStoredSmsBody { index: 9 };
+        assert_eq!(
+            StoredSmsBodyResponse {
+                body: String::try_from("$Tata/CAESLgol").unwrap(),
+            },
+            read_cmd
+                .parse(Ok(
+                    b"+CMGR: \"STO UNSENT\",\"+36301234567\",\"\"\r\n$Tata/CAESLgol"
+                ))
+                .unwrap()
+        );
+        assert_eq!(
+            Err(atat::Error::Parse),
+            read_cmd.parse(Ok(b"NOT_A_CMGR_RESPONSE"))
+        );
+
+        let send_cmd = AtSendStoredSms { index: 9 };
+        assert_eq!(
+            SendStoredSmsResponse { mr: 29 },
+            send_cmd.parse(Ok(b"+CMSS: 29")).unwrap()
         );
     }
 
@@ -942,11 +1228,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_send_sms() {
+    async fn test_send_sms_verified_via_cmgw_cmgr_cmss_cmgd() {
         let mut client = crate::at::tests::ClientMock::default();
-        client.results.push_back(Ok(b""));
-        client.results.push_back(Ok(b""));
-        client.results.push_back(Ok("+CMGS: 1".as_bytes()));
+        client.results.push_back(Ok(b"")); // AT+CSCS="IRA"
+        client.results.push_back(Ok(b"")); // AT+CMGW prompt
+        client.results.push_back(Ok(b"+CMGW: 9")); // AtSMSWriteData
+        client.results.push_back(Ok(
+            b"+CMGR: \"STO UNSENT\",\"+36301234567\",\"\"\r\nthis is the text message",
+        )); // AtReadStoredSmsBody
+        client.results.push_back(Ok(b"+CMSS: 29")); // AtSendStoredSms
+        client.results.push_back(Ok(b"")); // AT+CMGD=9,0
 
         let mut pico = crate::at::tests::PicoMock::default();
         send_sms(
@@ -956,15 +1247,102 @@ mod tests {
             &String::try_from("this is the text message").unwrap(),
         )
         .await;
-        assert_eq!(3, client.sent_commands.len());
-        assert_eq!("AT+CSCS=\"IRA\"\r", client.sent_commands.get(0).unwrap());
         assert_eq!(
-            "AT+CMGS=\"+36301234567\"\r",
-            client.sent_commands.get(1).unwrap()
+            client
+                .sent_commands
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<alloc::vec::Vec<_>>(),
+            alloc::vec![
+                "AT+CSCS=\"IRA\"\r",
+                "AT+CMGW=\"+36301234567\"\r",
+                "this is the text message\x1a",
+                "AT+CMGR=9\r",
+                "AT+CMSS=9\r",
+                "AT+CMGD=9,0\r",
+            ]
         );
+    }
+
+    #[tokio::test]
+    async fn test_send_sms_retries_when_stored_draft_is_corrupted() {
+        let mut client = crate::at::tests::ClientMock::default();
+        client.results.push_back(Ok(b"")); // AT+CSCS="IRA"
+        // Attempt 1: UART TX drops characters mid-payload (like the real `"` glitch).
+        client.results.push_back(Ok(b"")); // AT+CMGW prompt
+        client.results.push_back(Ok(b"+CMGW: 9")); // AtSMSWriteData
+        client.results.push_back(Ok(
+            b"+CMGR: \"STO UNSENT\",\"+36301234567\",\"\"\r\n$Tata/corrupt\"body",
+        )); // mismatch!
+        client.results.push_back(Ok(b"")); // AT+CMGD=9,0 deletes corrupted draft
+        // Attempt 2: stored draft matches -> sends via AT+CMSS and deletes slot.
+        client.results.push_back(Ok(b"")); // AT+CMGW prompt
+        client.results.push_back(Ok(b"+CMGW: 9")); // AtSMSWriteData
+        client.results.push_back(Ok(
+            b"+CMGR: \"STO UNSENT\",\"+36301234567\",\"\"\r\n$Tata/expected_clean_payload",
+        )); // matches!
+        client.results.push_back(Ok(b"+CMSS: 30")); // AtSendStoredSms
+        client.results.push_back(Ok(b"")); // AT+CMGD=9,0
+
+        let mut pico = crate::at::tests::PicoMock::default();
+        send_sms(
+            &mut client,
+            &mut pico,
+            &String::try_from("+36301234567").unwrap(),
+            &String::try_from("$Tata/expected_clean_payload").unwrap(),
+        )
+        .await;
         assert_eq!(
-            "this is the text message\x1a",
-            client.sent_commands.get(2).unwrap()
+            client
+                .sent_commands
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<alloc::vec::Vec<_>>(),
+            alloc::vec![
+                "AT+CSCS=\"IRA\"\r",
+                "AT+CMGW=\"+36301234567\"\r",
+                "$Tata/expected_clean_payload\x1a",
+                "AT+CMGR=9\r",
+                "AT+CMGD=9,0\r",
+                "AT+CMGW=\"+36301234567\"\r",
+                "$Tata/expected_clean_payload\x1a",
+                "AT+CMGR=9\r",
+                "AT+CMSS=9\r",
+                "AT+CMGD=9,0\r",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_send_sms_falls_back_to_cmgs_when_cmgw_storage_fails() {
+        let mut client = crate::at::tests::ClientMock::default();
+        client.results.push_back(Ok(b"")); // AT+CSCS="IRA"
+        client.results.push_back(Ok(b"")); // AT+CMGW prompt
+        client.results.push_back(Err(atat::InternalError::Error)); // +CMS ERROR: 322 (memory full)
+        client.results.push_back(Ok(b"")); // AT+CMGS fallback prompt
+        client.results.push_back(Ok(b"+CMGS: 1")); // AtSMSData
+
+        let mut pico = crate::at::tests::PicoMock::default();
+        send_sms(
+            &mut client,
+            &mut pico,
+            &String::try_from("+36301234567").unwrap(),
+            &String::try_from("this is the text message").unwrap(),
+        )
+        .await;
+        assert_eq!(
+            client
+                .sent_commands
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<alloc::vec::Vec<_>>(),
+            alloc::vec![
+                "AT+CSCS=\"IRA\"\r",
+                "AT+CMGW=\"+36301234567\"\r",
+                "this is the text message\x1a",
+                "AT+CMGS=\"+36301234567\"\r",
+                "this is the text message\x1a",
+            ]
         );
     }
 
@@ -972,6 +1350,7 @@ mod tests {
     async fn test_send_sms_aborts_data_when_cmgs_prompt_fails() {
         let mut client = crate::at::tests::ClientMock::default();
         client.results.push_back(Ok(b"")); // AT+CSCS="IRA"
+        client.results.push_back(Err(atat::InternalError::Error)); // AT+CMGW prompt fails -> fallback
         client.results.push_back(Err(atat::InternalError::Timeout)); // AT+CMGS fails
         let mut pico = crate::at::tests::PicoMock::default();
 
@@ -982,9 +1361,10 @@ mod tests {
             &String::<160>::try_from("$tATA/location/12345").unwrap(),
         )
         .await;
-        assert_eq!(2, client.sent_commands.len());
+        assert_eq!(3, client.sent_commands.len());
         assert_eq!("AT+CSCS=\"IRA\"\r", client.sent_commands[0]);
-        assert!(client.sent_commands[1].starts_with("AT+CMGS="));
+        assert!(client.sent_commands[1].starts_with("AT+CMGW="));
+        assert!(client.sent_commands[2].starts_with("AT+CMGS="));
     }
 
     #[tokio::test]
