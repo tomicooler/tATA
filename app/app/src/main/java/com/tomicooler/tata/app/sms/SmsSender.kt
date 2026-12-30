@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.telephony.SmsManager
+import android.util.Log
 import androidx.core.content.ContextCompat
 
 class SmsSender(private val context: Context) {
@@ -23,6 +24,8 @@ class SmsSender(private val context: Context) {
             SmsManager.getDefault()
         } ?: return false
 
+        Log.d(TAG, "Sending SMS (${message.length} chars): $message")
+
         return try {
             val parts = manager.divideMessage(message)
             if (parts.size <= 1) {
@@ -31,8 +34,13 @@ class SmsSender(private val context: Context) {
                 manager.sendMultipartTextMessage(phoneNumber, null, parts, null, null)
             }
             true
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to send SMS", e)
             false
         }
+    }
+
+    private companion object {
+        const val TAG = "TataSmsSender"
     }
 }

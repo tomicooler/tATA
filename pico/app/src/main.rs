@@ -427,10 +427,18 @@ impl embedded_io_async::Read for MonitoringUartRx {
     }
 }
 
-/// Workaround for `embassy-rp` 0.10 `BufferedUart` TX wrap-around stall:
-/// when the contiguous tail slice before ring wrap is < 16 bytes (RP2040/RP2350 PL011 TX FIFO
-/// half-full interrupt threshold), TXRIS never re-triggers until `UART0_IRQ` is pended again.
+/// Workaround for `embassy-rp` 0.10 `BufferedUart` TX wrap-around stall AND SIM868
+/// no-flow-control RX FIFO overruns:
+/// - When the contiguous tail slice before ring wrap is < 16 bytes (PL011 TX FIFO half-full
+///   threshold), TXRIS never re-triggers until `UART0_IRQ` is pended again.
+/// - Waveshare Pico-SIM868 has no RTS/CTS lines, so long unpaced bursts at 115200 baud
+///   (e.g. 74–161 B SMS bodies) can overrun SIM868's UART RX FIFO and drop bytes mid-payload.
+///   Capping each write to 16 bytes with a 3 ms inter-chunk gap (16 B clocks out in 1.39 ms at
+///   115200 baud) leaves ~1.6 ms for SIM868 to drain its FIFO while adding 0 ms to short commands.
 struct ReliableUartTx(BufferedUartTx);
+
+const UART_TX_CHUNK_BYTES: usize = 16;
+const UART_TX_CHUNK_GAP: Duration = Duration::from_millis(3);
 
 impl embedded_io_async::ErrorType for ReliableUartTx {
     type Error = uart::Error;
@@ -438,12 +446,18 @@ impl embedded_io_async::ErrorType for ReliableUartTx {
 
 impl embedded_io_async::Write for ReliableUartTx {
     async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
-        loop {
-            match with_timeout(Duration::from_millis(10), self.0.write(buf)).await {
-                Ok(res) => return res,
+        let chunk = &buf[..buf.len().min(UART_TX_CHUNK_BYTES)];
+        let written = loop {
+            match with_timeout(Duration::from_millis(10), self.0.write(chunk)).await {
+                Ok(res) => break res?,
                 Err(_) => cortex_m::peripheral::NVIC::pend(embassy_rp::pac::Interrupt::UART0_IRQ),
             }
+        };
+        if buf.len() > written {
+            self.flush().await?;
+            Timer::after(UART_TX_CHUNK_GAP).await;
         }
+        Ok(written)
     }
 
     async fn flush(&mut self) -> Result<(), Self::Error> {
@@ -463,11 +477,12 @@ impl embedded_io_async::Write for ReliableUartTx {
 /// - SIM868 enters sleep after 5 s of UART RXD inactivity (with no active call/interrupt).
 /// - To wake from sleep mode 2, send at least one character (the first byte is discarded),
 ///   wait > 100 ms, then send AT commands.
-/// - `last_activity` is refreshed whenever a command completes without timing out, so chained
-///   exchanges like `AT+CMGS` -> `AtSMSData` (< 50 ms apart) never inject wake bytes.
+/// - `last_tx` records when the previous command was transmitted (not when its response arrived),
+///   so chained exchanges like `AT+CMGW`/`AT+CMGS` -> SMS data (< 50 ms apart) never inject wake
+///   bytes, while commands following a 15 s `+CMSS`/`+CMGS` cellular wait DO wake SIM868 first.
 struct WakingAtatClient<'a, W: AsyncWrite, const INGRESS_BUF_SIZE: usize> {
     inner: Client<'a, W, INGRESS_BUF_SIZE>,
-    last_activity: Option<Instant>,
+    last_tx: Option<Instant>,
 }
 
 const MODEM_SLEEP_IDLE_THRESHOLD: Duration = Duration::from_millis(4_000);
@@ -477,12 +492,12 @@ impl<'a, W: AsyncWrite, const INGRESS_BUF_SIZE: usize> WakingAtatClient<'a, W, I
     fn new(inner: Client<'a, W, INGRESS_BUF_SIZE>) -> Self {
         Self {
             inner,
-            last_activity: None,
+            last_tx: None,
         }
     }
 
     async fn wake_if_idle(&mut self) {
-        let needs_wake = match self.last_activity {
+        let needs_wake = match self.last_tx {
             None => true,
             Some(t) => t.elapsed() >= MODEM_SLEEP_IDLE_THRESHOLD,
         };
@@ -491,7 +506,7 @@ impl<'a, W: AsyncWrite, const INGRESS_BUF_SIZE: usize> WakingAtatClient<'a, W, I
         }
 
         // Send ESC + wake pulse directly on UART TX and wait >= 100 ms for SIM868 to exit sleep.
-        // ESC also cancels any unfinished AT+CMGS `>` prompt left open across a warm Pico reset.
+        // ESC also cancels any unfinished AT+CMGW/AT+CMGS `>` prompt left open across a warm reset.
         let writer = self.inner.inner();
         let _ = with_timeout(Duration::from_millis(200), writer.write_all(b"\x1bAT\r")).await;
         let _ = with_timeout(Duration::from_millis(200), writer.flush()).await;
@@ -499,15 +514,16 @@ impl<'a, W: AsyncWrite, const INGRESS_BUF_SIZE: usize> WakingAtatClient<'a, W, I
 
         // `Client::send` resets `ResponseSlot` before writing, discarding any OK/ERROR from the
         // raw wake pulse and verifying UART synchronization before the caller's command runs.
+        let tx_started = Instant::now();
         if self.inner.send(&AtWake).await.is_ok() {
-            self.last_activity = Some(Instant::now());
+            self.last_tx = Some(tx_started);
         }
     }
 
-    fn record_result<R>(&mut self, res: &Result<R, atat::Error>) {
+    fn record_result<R>(&mut self, res: &Result<R, atat::Error>, tx_started: Instant) {
         match res {
-            Err(atat::Error::Timeout) => self.last_activity = None,
-            _ => self.last_activity = Some(Instant::now()),
+            Err(atat::Error::Timeout) => self.last_tx = None,
+            _ => self.last_tx = Some(tx_started),
         }
     }
 }
@@ -536,15 +552,17 @@ impl<W: AsyncWrite, const INGRESS_BUF_SIZE: usize> AtatClient
             -> Result<(), <Self::Writer as embedded_io_async::ErrorType>::Error>,
     ) -> Result<Cmd::Response, atat::Error> {
         self.wake_if_idle().await;
+        let tx_started = Instant::now();
         let res = self.inner.send_with(cmd, write).await;
-        self.record_result(&res);
+        self.record_result(&res, tx_started);
         res
     }
 
     async fn send<Cmd: AtatCmd>(&mut self, cmd: &Cmd) -> Result<Cmd::Response, atat::Error> {
         self.wake_if_idle().await;
+        let tx_started = Instant::now();
         let res = self.inner.send(cmd).await;
-        self.record_result(&res);
+        self.record_result(&res, tx_started);
         res
     }
 }
