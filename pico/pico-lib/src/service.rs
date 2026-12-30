@@ -680,7 +680,7 @@ impl Service {
             info!("Service: battery updated {}", self.status.battery);
 
             const BATTERY_LOW: f32 = 0.25;
-            const THREE_HOURS: i64 = 3 * 60 * 60 * 1000;
+            const TWENTY_FOUR_HOURS: i64 = 24 * 60 * 60 * 1000;
 
             if self.status.battery < BATTERY_LOW
                 && self.cfg.battery_alerts
@@ -689,7 +689,7 @@ impl Service {
                 let now = pico.rtc_now_millis();
                 if !is_valid_unix_millis(now) {
                     info!("Service: skipping battery alert because RTC time is not synced");
-                } else if (now - self.status.last_battery_alert) > THREE_HOURS {
+                } else if (now - self.status.last_battery_alert) > TWENTY_FOUR_HOURS {
                     self.status.last_battery_alert = now;
                     let message = format!("Battery alert {:.2} %!", self.status.battery * 100.0);
                     send_sms(
@@ -1106,9 +1106,9 @@ mod tests {
         assert_eq!(client.sent_commands.len(), 4);
         assert_eq!(client.sent_commands[3], "Battery alert 20.00 %!\x1a");
 
-        // Second low-battery reading within 3 hours must not send another SMS.
+        // Second low-battery reading within 24 hours must not send another SMS.
         client.sent_commands.clear();
-        pico.uptime_millis += 60 * 60 * 1000;
+        pico.uptime_millis += 23 * 60 * 60 * 1000;
         client.results.push_back(Ok(b"+CBC: 0,15,3600\r\n"));
         service
             .update_battery(&mut client, &mut pico, &mut store)
@@ -1117,6 +1117,21 @@ mod tests {
         assert!((service.status.battery - 0.15).abs() < 1e-6);
         assert_eq!(client.sent_commands.len(), 1);
         assert_eq!(client.sent_commands[0], "AT+CBC\r");
+
+        // After 24 hours have elapsed, another low-battery alert is sent.
+        client.sent_commands.clear();
+        pico.uptime_millis += 60 * 60 * 1000 + 1;
+        let expected_second_alert_ts = pico.uptime_millis;
+        client.results.push_back(Ok(b"+CBC: 0,10,3500\r\n"));
+        push_sms_ok(&mut client);
+        service
+            .update_battery(&mut client, &mut pico, &mut store)
+            .await;
+
+        assert!((service.status.battery - 0.10).abs() < 1e-6);
+        assert_eq!(service.status.last_battery_alert, expected_second_alert_ts);
+        assert_eq!(client.sent_commands.len(), 4);
+        assert_eq!(client.sent_commands[3], "Battery alert 10.00 %!\x1a");
     }
 
     #[tokio::test]

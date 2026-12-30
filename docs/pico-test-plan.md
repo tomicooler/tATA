@@ -135,7 +135,7 @@ A step-by-step checklist for verifying the **tATA Pico firmware** (`RP2040` / `R
 - [ ] **24-hour battery soak test:**
   - Charge battery to 100%, unplug USB, and leave idle with `service:on` (`checksecs:900`, `polls:60`).
   - After 24 h, request location/status -> confirm device is still responsive and battery % matches expected drain (~30–40%/day on 600 mAh, ~10–12%/day on 2000 mAh).
-  - *(When battery drops below 25% with synced RTC and `bat:on`)* Confirm low-battery SMS arrives at most once per 3 hours.
+  - *(When battery drops below 25% with synced RTC and `bat:on`)* Confirm low-battery SMS arrives at most once per 24 hours.
 
 ---
 
