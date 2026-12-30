@@ -2,6 +2,8 @@
 
 This guide covers building, flashing, and debugging the **Raspberry Pi Pico firmware** (`pico/`) and building and installing the **Android companion app** (`app/`).
 
+> **Need to set up your machine or build without installing toolchains locally?** See the [Development & Build Environment Setup Guide](setup-dev-env.md) for full Arch Linux dependency installation and one-command Docker builds (`./docker/build.sh`) for both the Android `.apk` and Pico `.uf2` images.
+
 ---
 
 ## Hardware Requirements
